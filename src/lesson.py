@@ -219,6 +219,22 @@ class LessonConfig:
             minutes, self.review_limit, self.scene_cards, self.reading_cards
         )
 
+    def known_for(self, name: str) -> str:
+        """language-learning-audio #643: その人のレッスンの案内の言語 (/lesson-configure の「案内の言語」、未設定なら LESSON_KNOWN)."""
+        return self.user_settings(name).known or self.known
+
+    def profile_for(self, known: str) -> str:
+        """その案内の言語の音声プロファイル: LESSON_PROFILE の言語の部分 (「-ja.toml」) を替えたもの. その名前のファイルがなければ
+        LESSON_PROFILE のまま (案内の声が合わなくても、レッスンは作れる)."""
+        suffix = f"-{self.known}.toml"
+        if known == self.known or not self.profile.endswith(suffix):
+            return self.profile
+        other = self.profile[: -len(suffix)] + f"-{known}.toml"
+        if (self.lla_dir / other).exists():
+            return other
+        logging.warning(f"案内の言語 {known} の音声プロファイル {other} がないので {self.profile} を使います")
+        return self.profile
+
     def generate_args(
         self,
         name: str,
@@ -230,8 +246,10 @@ class LessonConfig:
         instructions: str | None = None,
         own_args: list[str] | None = None,
         background: str | None = None,
+        known: str | None = None,
     ) -> list[str]:
-        """instructions: audiolesson の --instructions (UserSettings.instructions_arg). None なら渡さない.
+        """known: audiolesson の --known (``known_for``). None なら LESSON_KNOWN. 音声プロファイルはその言語のもの (``profile_for``).
+        instructions: audiolesson の --instructions (UserSettings.instructions_arg). None なら渡さない.
         background: audiolesson の --background (UserSettings.background_arg). None なら渡さない.
         trip: 旅程のプロフィール (Lessons.generate_and_post が trip.resolve で決める).
         lever_args: チャンネルのトピックのレバー (src/levers.py). None なら extra_args のまま.
@@ -247,9 +265,9 @@ class LessonConfig:
             "--curriculum",
             self.curriculum,
             "--known",
-            self.known,
+            known or self.known,
             "--profile",
-            self.profile,
+            self.profile_for(known or self.known),
             "--minutes",
             f"{(minutes if minutes is not None else self.minutes):g}",
             "--learner",
@@ -746,6 +764,7 @@ class Lessons:
         own_name: str | None = None,
         own_age: int | None = None,
         background: str | None = None,
+        known: str | None = None,
     ) -> None:
         """/lesson-configure: 指定した項目だけ変えて保存し、今の設定を本人にだけ見せる. own_name「-」と own_age 0 は教材の人物に戻す (#428)."""
         name = self.cfg.users.get(interaction.user.id)
@@ -764,7 +783,7 @@ class Lessons:
         changed = {
             k: v
             for k, v in (("minutes", minutes), ("new_list", new_list), ("order", order), ("explain", explain), ("instructions", instructions),
-                         ("background", background))
+                         ("background", background), ("known", known))
             if v is not None
         }
         if own_name is not None:
@@ -777,7 +796,7 @@ class Lessons:
             usersettings.save(self.cfg.user_dir(name), settings)
         head = "設定を変更しました。" if changed else "今の設定です。"
         await interaction.response.send_message(
-            f"{head}\n{settings.describe()}", ephemeral=True
+            f"{head}\n{settings.describe(self.cfg.known)}", ephemeral=True
         )
 
     @answers_on_failure("レッスンの準備に失敗しました。もう一度 /lesson を実行してください。")
@@ -836,7 +855,7 @@ class Lessons:
                 queue.save(path)
             if not auto:
                 await self.refine_queue(name, queue, today, path)
-                await self.refresh_wording(queue, today, path)
+                await self.refresh_wording(queue, today, path, name)
             savings = None if auto else await self.review_savings(channel, name, m)
             keys = (
                 []
@@ -1035,7 +1054,7 @@ class Lessons:
             for e in queue.entries.values()
             if not e.bonus
         ]
-        args = ["refine-review", self.cfg.curriculum, "--known", self.cfg.known, "-l", str(self.cfg.learner_path(name))]
+        args = ["refine-review", self.cfg.curriculum, "--known", self.cfg.known_for(name), "-l", str(self.cfg.learner_path(name))]
         try:
             rc, out, _ = await asyncio.wait_for(
                 run_cli(self.cfg, args, stdin=json.dumps({"review": review}, ensure_ascii=False)), timeout=60
@@ -1056,7 +1075,7 @@ class Lessons:
         queue.save(path)
 
     async def refresh_wording(
-        self, queue: ReviewQueue, today: date, path: Path
+        self, queue: ReviewQueue, today: date, path: Path, name: str | None = None
     ) -> None:
         """出す前に、1 項目だけの問いの問い方を今のコースの言い方に直す (language-learning-audio #73,
         #220): 保存した問い方は plan を作った時点のもので、その後コースが直っても古いままだった
@@ -1068,7 +1087,8 @@ class Lessons:
         ]
         if not ids:
             return
-        args = ["questions", self.cfg.curriculum, "--known", self.cfg.known, "--ids", ",".join(ids)]
+        known = self.cfg.known_for(name) if name else self.cfg.known  # #643: in the language the learner's lessons are given in
+        args = ["questions", self.cfg.curriculum, "--known", known, "--ids", ",".join(ids)]
         try:
             rc, out, _ = await asyncio.wait_for(run_cli(self.cfg, args), timeout=60)
             if rc != 0:
@@ -1259,6 +1279,7 @@ class Lessons:
             instructions=settings.instructions_arg(),
             own_args=own.generate_args(settings.own_name, settings.own_age),
             background=settings.background_arg(),
+            known=settings.known,
         )
         if source is not None and str(source.path) not in args:
             source = None  # LESSON_EXTRA_ARGS の --trip が優先された
@@ -1410,7 +1431,8 @@ class Lessons:
             # the CLI runs inside the with: a trip set in the channel topic is a temporary file that the with removes
             with trip.resolve(self.cfg.trip_path(name), channel) as (source, _warning):
                 args = self.cfg.generate_args(name, False, source.path if source else None, lever_args, minutes=minutes, order=settings.order, instructions=settings.instructions_arg(),
-                                              own_args=own.generate_args(settings.own_name, settings.own_age), background=settings.background_arg())
+                                              own_args=own.generate_args(settings.own_name, settings.own_age), background=settings.background_arg(),
+                                              known=settings.known)
                 args = [*args, "--dry-run", "--no-audio"]
                 if "--out" in args:
                     args[args.index("--out") + 1] = str(tmp)
@@ -1661,6 +1683,7 @@ def setup(
         own_name="自己紹介で言う自分の名前（1語、例: Kenji。「-」で教材の名前に戻す）",
         own_age="自己紹介で言う自分の年齢（教材にある年齢のときだけ使われます。0 で教材の年齢に戻す）",
         background="豆知識に日本との比較（銭湯、お土産など）を入れるか",
+        known="レッスンの案内（指示・意味・豆知識）の言語。次のレッスンから。覚えた項目と復習の予定はそのまま",
     )
     @app_commands.choices(
         minutes=minute_choices,
@@ -1679,6 +1702,9 @@ def setup(
         background=[
             app_commands.Choice(name=v, value=k) for k, v in usersettings.BACKGROUND.items()
         ],
+        known=[
+            app_commands.Choice(name=v, value=k) for k, v in usersettings.KNOWN.items()
+        ],
     )
     async def lesson_configure(
         interaction: discord.Interaction,
@@ -1690,6 +1716,7 @@ def setup(
         own_name: str | None = None,
         own_age: app_commands.Range[int, 0, 120] | None = None,
         background: app_commands.Choice[str] | None = None,
+        known: app_commands.Choice[str] | None = None,
     ) -> None:
         await lessons.configure(
             interaction,
@@ -1701,6 +1728,7 @@ def setup(
             own_name,
             own_age,
             background.value if background else None,
+            known.value if known else None,
         )
 
     async def lesson_auto(interaction: discord.Interaction) -> None:
