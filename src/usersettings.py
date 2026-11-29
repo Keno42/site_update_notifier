@@ -37,6 +37,9 @@ INSTRUCTIONS_ASK_FROM = 10  # この数のレッスンを終えたら聞く (aud
 # language-learning-audio #625: 豆知識が前提にする学習者の背景 (audiolesson の --background). 「日本」は日本との比較や日本語の言葉を
 # 入れた豆知識をそのまま、「なし」はその比較を除いた版にする. この bot の画面は日本語なので、未設定 (None) は日本
 BACKGROUND = {"ja": "日本（日本との比較を入れる）", "none": "なし（日本との比較を入れない）"}
+# language-learning-audio #643: レッスンの案内 (指示・意味・解説) の言語 (audiolesson の --known). 未設定 (None) は config の LESSON_KNOWN.
+# 切り替えても項目・復習の予定・履歴はそのまま. 次のレッスンから
+KNOWN = {"en": "英語", "ja": "日本語"}
 # これより短いレッスンのフィードバックは「量・難しさ」「練習が足りなかった」と送信だけ
 OWN_AGE_RANGE = (1, 120)  # #428: /lesson-configure の年齢
 COMPACT_FEEDBACK_BELOW = 15
@@ -60,14 +63,17 @@ class UserSettings:
     own_age: int | None = None
     # BACKGROUND のキー. None は日本 (今までどおり)
     background: str | None = None
+    # KNOWN のキー. None は config の既定
+    known: str | None = None
 
-    def describe(self) -> str:
+    def describe(self, default_known: str | None = None) -> str:
         return (
             f"レッスンの長さ: {self.minutes:g}分 / 新出表現の一覧: {NEW_LIST[self.new_list]}"
             f" / 並び順: {ORDER[self.order]} / フィードバック後の解説: {EXPLAIN[self.explain]}"
             f" / アイスランド語の指示: {INSTRUCTIONS.get(self.instructions or '', '未回答')}"
             f" / 自己紹介の名前: {self.own_name or '教材のまま'} / 年齢: {self.own_age if self.own_age is not None else '教材のまま'}"
             f" / 豆知識の背景: {BACKGROUND[self.background or 'ja']}"
+            f" / 案内の言語: {KNOWN.get(self.known or default_known or '', '既定')}"
         )
 
     def background_arg(self) -> str | None:
@@ -108,6 +114,7 @@ def load(user_dir: Path, default: UserSettings, legacy: UserSettings) -> UserSet
         own_name=raw["own_name"] if isinstance(raw.get("own_name"), str) and own.valid_name(raw["own_name"]) else None,
         own_age=raw["own_age"] if isinstance(raw.get("own_age"), int) and OWN_AGE_RANGE[0] <= raw["own_age"] <= OWN_AGE_RANGE[1] else None,
         background=raw["background"] if raw.get("background") in BACKGROUND else None,
+        known=raw["known"] if raw.get("known") in KNOWN else None,
     )
 
 
