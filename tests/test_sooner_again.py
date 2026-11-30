@@ -37,6 +37,22 @@ class SoonerAgainTests(unittest.TestCase):
 
             asyncio.run(run())
 
+    def test_new_items_never_crowd_them_out(self):
+        """Review of #261: with 24 or 25 new items, the new items took the select's places first, and last lesson's choices fell out."""
+        with tempfile.TemporaryDirectory() as td:
+            p = plan(40)
+            p["new_items"] = [{"id": f"n{k:02d}", "target": f"Nýtt {k}.", "meaning": f"新 {k}"} for k in range(30)]
+            record = record_of(Path(td), p)
+
+            async def run():
+                select = sooner_select(FeedbackView(record, 1, lambda a: None, previous_sooner=["r30", "r35"]))  # type: ignore[arg-type,return-value]
+                values = [o.value for o in select.options]
+                self.assertEqual(len(values), 25)
+                self.assertEqual(values[:2], ["r30", "r35"])
+                self.assertEqual(values[2:], [f"n{k:02d}" for k in range(23)], "the new items fill the rest")
+
+            asyncio.run(run())
+
     def test_with_nothing_chosen_before_the_order_is_as_it_was(self):
         with tempfile.TemporaryDirectory() as td:
             record = record_of(Path(td), plan(30))

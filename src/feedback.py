@@ -1038,9 +1038,12 @@ class FeedbackView(discord.ui.View):
         self.sending = False  # 「送信」の記録の途中: 押し直しは記録しない
         self.submitted = False  # 記録が済んだ: 開いたままの「他の表現を追加」は、もう加えない (review of #240)
         self.answers = Answers()
-        new = record.new_items()[:25]
+        # language-learning-audio #579: last lesson's choices take their places in the select (25 options) first, then today's new items,
+        # then the other reviewed ones, so many new items never crowd them out
         again = set(previous_sooner or [])
-        reviewed = record.reviewed_choices(25 - len(new), first=list(again))
+        kept = [i for i in record.reviewed_choices(min(len(again), 25), first=list(again)) if i["id"] in again]
+        new = record.new_items()[: 25 - len(kept)]
+        reviewed = record.reviewed_choices(25 - len(new), first=list(again))  # the kept ones first, then the others in the room left
         # language-learning-audio #585: the items the lesson asked that the select cannot hold (Discord: 25 options), chosen in
         # «他の表現を追加» (``MoreSoonerView``). ``answers.sooner`` is always the select's choices and these together
         self.picked: list[str] = []  # the select's own choices
