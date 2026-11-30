@@ -53,6 +53,37 @@ class SoonerAgainTests(unittest.TestCase):
 
             asyncio.run(run())
 
+    def test_a_new_item_that_gave_its_place_is_offered_in_the_picker(self):
+        """Review of #261: with 24 new items and two earlier choices, one new item was in neither the select nor «他の表現を追加»."""
+        from tests.test_feedback import interaction
+
+        with tempfile.TemporaryDirectory() as td:
+            p = plan(40)
+            p["new_items"] = [{"id": f"n{k:02d}", "target": f"Nýtt {k}.", "meaning": f"新 {k}"} for k in range(24)]
+            p["exercises"] += [{"index": 100 + k, "kind": "intro", "stage": "intro", "items": [f"n{k:02d}"], "label": "", "start_s": 30.0 + k,
+                                "duration_s": 5} for k in range(24)]
+            record = record_of(Path(td), p)
+
+            async def run():
+                view = FeedbackView(record, 1, lambda a: None, previous_sooner=["r30", "r35"])  # type: ignore[arg-type,return-value]
+                select = sooner_select(view)
+                values = [o.value for o in select.options]
+                self.assertEqual(values[:2], ["r30", "r35"])
+                self.assertNotIn("n23", values, "the select is full")
+                more = next(c for c in view.children if getattr(c, "label", "") and c.label.startswith("他の表現を追加"))
+                log = []
+                await more.callback(interaction(log))
+                picker = log[-1][2]["view"]
+                ids = [i["id"] for i, _ in picker.items]
+                self.assertEqual(ids[0], "n23", "the displaced new item, at the time it was introduced (before the reviews asked later)")
+                self.assertTrue(picker.select.options[0].description.startswith("新出 "))
+                picker.select._values = ["n23"]
+                await picker.select.callback(interaction(log))
+                await {c.label: c for c in picker.children if getattr(c, "label", "")}["追加"].callback(interaction(log))
+                self.assertIn("n23", view.answers.sooner)
+
+            asyncio.run(run())
+
     def test_with_nothing_chosen_before_the_order_is_as_it_was(self):
         with tempfile.TemporaryDirectory() as td:
             record = record_of(Path(td), plan(30))

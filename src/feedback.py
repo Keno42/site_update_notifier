@@ -359,18 +359,22 @@ class Record:
         return [described[i] for i in order[:limit]]
 
     def asked_more(self, shown: set[str] | frozenset[str]) -> list[tuple[dict, float]]:
-        """新出以外で、このレッスンで言わせた項目のうち ``shown`` (フォームの欄に出ている項目) にないもの全部と、最初に問われた時刻 (秒):
+        """このレッスンで言わせた項目のうち ``shown`` (フォームの欄に出ている項目) にないもの全部と、最初に問われた時刻 (秒):
         レッスンで最初に問われた順 (language-learning-audio #585: lesson 65 は 59 項目を問い、欄に出せたのは 15. «húfu» は 43 番目で選べなかった).
+        欄に入りきらなかった新出も含める (前回選んだ項目に欄を譲った新出: #261 の review). 新出の時刻は、最初に出てきた練習 (紹介) の時刻.
         「他の表現を追加」の選び直し画面 (``MoreSoonerView``) が、ページに分けて出す."""
         new = {i["id"] for i in self.new_items()}
-        described = self.items()
+        described = {**self.items(), **{i["id"]: i for i in self.new_items()}}
         first: dict[str, float] = {}
         for e in self.plan.get("exercises", []):
-            if e.get("kind") in ("recall", "connect", "generative"):
-                for i in e.get("items", []):
-                    if i not in new and i in described and i not in shown and i not in first:
-                        first[i] = float(e.get("start_s") or 0.0)
-        return [(described[i], t) for i, t in first.items()]
+            for i in e.get("items", []):
+                if i in shown or i in first or i not in described:
+                    continue
+                if i in new or e.get("kind") in ("recall", "connect", "generative"):
+                    first[i] = float(e.get("start_s") or 0.0)
+        for i in new - set(first) - set(shown):  # a new item no exercise names (an older plan): at the lesson's start
+            first[i] = 0.0
+        return sorted(((described[i], t) for i, t in first.items()), key=lambda it: it[1])
 
     def candidates(self) -> list[dict]:
         """カードに出す候補 (MAX_CANDIDATES 件まで). 同じ場面の繰り返し (古いレッスンの
@@ -933,6 +937,7 @@ class MoreSoonerView(discord.ui.View):
         super().__init__(timeout=900)
         self.form = form
         self.items = form.more_items
+        self.new_ids = {i["id"] for i in form.record.new_items()}
         self.chosen: list[str] = list(form.more)
         self.page = 0
         self._layout()
@@ -951,7 +956,7 @@ class MoreSoonerView(discord.ui.View):
             discord.SelectOption(
                 label=_clip(i.get("target") or i["id"]),
                 value=i["id"],
-                description=_clip(f"復習 {_clock(t)} · " + (i.get("meaning") or "")),
+                description=_clip(f"{'新出' if i['id'] in self.new_ids else '復習'} {_clock(t)} · " + (i.get("meaning") or "")),
                 default=i["id"] in self.chosen,
             )
             for i, t in page
