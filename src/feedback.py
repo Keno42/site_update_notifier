@@ -262,6 +262,15 @@ class Ledger:
                 out.append(event)
         return out
 
+    def previous_sooner(self, record: "Record") -> list[str]:
+        """前のレッスン (``record`` より前で、いちばん新しいフィードバックのあるレッスン) で「練習が足りなかった・言えなかった」に選んだ項目
+        (language-learning-audio #579: 難しい項目は、続けて選ぶかどうかで何日か続けて出すかが決まる). 同じレッスンへの送り直しは最後のもの."""
+        earlier = [e for e in self.events() if isinstance(e.get("lesson"), int) and e["lesson"] < record.lesson and isinstance(e.get("sooner"), list)]
+        if not earlier:
+            return []
+        last = max(e["lesson"] for e in earlier)
+        return [i for i in [e for e in earlier if e["lesson"] == last][-1]["sooner"] if isinstance(i, str)]
+
     def export(self, ref: str | int | None, out_dir: Path) -> Path | None:
         """その記録へのフィードバックと記録一式を zip にする (GitHub や外部の分析用)."""
         record = self.load(ref)
@@ -327,9 +336,10 @@ class Record:
         """今日の新出 (同じ id は 1 つ, #78)."""
         return newlist.unique_items(list(self.plan.get("new_items", [])))
 
-    def reviewed_choices(self, limit: int) -> list[dict]:
+    def reviewed_choices(self, limit: int, first: list[str] | None = None) -> list[dict]:
         """新出以外で、このレッスンで言わせた (recall / connect / generative の問いに入った) 項目. 未解決 (open) の項目を先に、
         あとはレッスンで最初に問われた順に、``limit`` 件まで (language-learning-audio, lesson 28: 復習で言えなかった表現を選べなかった).
+        ``first`` (前のレッスンのフィードバックで選んだ項目) は、そのさらに前に出す (#579).
         対象は問いから決める: reviewed_items (復習に選ばれた項目) だけでは、つなぎの問いの «Hæ.» や文の中の «japönsku» が抜ける (#151 review).
         説明 (target) のない id は出さない (exercise_items のない古い plan). 新出は含めない (それは new_items の欄)."""
         if limit <= 0:
@@ -343,22 +353,28 @@ class Record:
                     if i not in new and i in described and i not in asked:
                         asked.append(i)
         open_ids = set(self.plan.get("open_items") or [])
-        order = [i for i in asked if i in open_ids] + [i for i in asked if i not in open_ids]
+        marked = set(first or [])  # language-learning-audio #579: chosen in the previous lesson's feedback, so they can be chosen again at once
+        order = ([i for i in asked if i in marked] + [i for i in asked if i in open_ids and i not in marked]
+                 + [i for i in asked if i not in open_ids and i not in marked])
         return [described[i] for i in order[:limit]]
 
     def asked_more(self, shown: set[str] | frozenset[str]) -> list[tuple[dict, float]]:
-        """新出以外で、このレッスンで言わせた項目のうち ``shown`` (フォームの欄に出ている項目) にないもの全部と、最初に問われた時刻 (秒):
+        """このレッスンで言わせた項目のうち ``shown`` (フォームの欄に出ている項目) にないもの全部と、最初に問われた時刻 (秒):
         レッスンで最初に問われた順 (language-learning-audio #585: lesson 65 は 59 項目を問い、欄に出せたのは 15. «húfu» は 43 番目で選べなかった).
+        欄に入りきらなかった新出も含める (前回選んだ項目に欄を譲った新出: #261 の review). 新出の時刻は、最初に出てきた練習 (紹介) の時刻.
         「他の表現を追加」の選び直し画面 (``MoreSoonerView``) が、ページに分けて出す."""
         new = {i["id"] for i in self.new_items()}
-        described = self.items()
+        described = {**self.items(), **{i["id"]: i for i in self.new_items()}}
         first: dict[str, float] = {}
         for e in self.plan.get("exercises", []):
-            if e.get("kind") in ("recall", "connect", "generative"):
-                for i in e.get("items", []):
-                    if i not in new and i in described and i not in shown and i not in first:
-                        first[i] = float(e.get("start_s") or 0.0)
-        return [(described[i], t) for i, t in first.items()]
+            for i in e.get("items", []):
+                if i in shown or i in first or i not in described:
+                    continue
+                if i in new or e.get("kind") in ("recall", "connect", "generative"):
+                    first[i] = float(e.get("start_s") or 0.0)
+        for i in new - set(first) - set(shown):  # a new item no exercise names (an older plan): at the lesson's start
+            first[i] = 0.0
+        return sorted(((described[i], t) for i, t in first.items()), key=lambda it: it[1])
 
     def candidates(self) -> list[dict]:
         """カードに出す候補 (MAX_CANDIDATES 件まで). 同じ場面の繰り返し (古いレッスンの
@@ -921,6 +937,7 @@ class MoreSoonerView(discord.ui.View):
         super().__init__(timeout=900)
         self.form = form
         self.items = form.more_items
+        self.new_ids = {i["id"] for i in form.record.new_items()}
         self.chosen: list[str] = list(form.more)
         self.page = 0
         self._layout()
@@ -939,7 +956,7 @@ class MoreSoonerView(discord.ui.View):
             discord.SelectOption(
                 label=_clip(i.get("target") or i["id"]),
                 value=i["id"],
-                description=_clip(f"復習 {_clock(t)} · " + (i.get("meaning") or "")),
+                description=_clip(f"{'新出' if i['id'] in self.new_ids else '復習'} {_clock(t)} · " + (i.get("meaning") or "")),
                 default=i["id"] in self.chosen,
             )
             for i, t in page
@@ -1013,7 +1030,9 @@ class FeedbackView(discord.ui.View):
         compact: bool = False,
         request_support: Callable[[discord.Interaction, dict], Awaitable[None]] | None = None,
         notify: Callable[[str], Awaitable[Any]] | None = None,
+        previous_sooner: list[str] | None = None,
     ) -> None:
+        """previous_sooner: 前のレッスンのフィードバックで「言えなかった」に選んだ項目 (``Ledger.previous_sooner``). 一覧のいちばん上に出す."""
         super().__init__(timeout=900)
         self.record = record
         self.owner_id = owner_id
@@ -1024,8 +1043,12 @@ class FeedbackView(discord.ui.View):
         self.sending = False  # 「送信」の記録の途中: 押し直しは記録しない
         self.submitted = False  # 記録が済んだ: 開いたままの「他の表現を追加」は、もう加えない (review of #240)
         self.answers = Answers()
-        new = record.new_items()[:25]
-        reviewed = record.reviewed_choices(25 - len(new))
+        # language-learning-audio #579: last lesson's choices take their places in the select (25 options) first, then today's new items,
+        # then the other reviewed ones, so many new items never crowd them out
+        again = set(previous_sooner or [])
+        kept = [i for i in record.reviewed_choices(min(len(again), 25), first=list(again)) if i["id"] in again]
+        new = record.new_items()[: 25 - len(kept)]
+        reviewed = record.reviewed_choices(25 - len(new), first=list(again))  # the kept ones first, then the others in the room left
         # language-learning-audio #585: the items the lesson asked that the select cannot hold (Discord: 25 options), chosen in
         # «他の表現を追加» (``MoreSoonerView``). ``answers.sooner`` is always the select's choices and these together
         self.picked: list[str] = []  # the select's own choices
@@ -1039,6 +1062,17 @@ class FeedbackView(discord.ui.View):
                 "sooner",
                 "練習が足りなかった・言えなかった表現（新出・復習、複数可・なければ選ばなくてOK）",
                 [
+                    # language-learning-audio #579: chosen in the previous lesson's feedback, first, so the learner can choose it again
+                    # (a hard item is kept coming for as many days as it is chosen)
+                    discord.SelectOption(
+                        label=_clip(i.get("target") or i["id"]),
+                        value=i["id"],
+                        description=_clip("前回も選んだ: " + (i.get("meaning") or "")),
+                    )
+                    for i in reviewed
+                    if i["id"] in again
+                ]
+                + [
                     discord.SelectOption(
                         label=_clip(i.get("target") or i["id"]),
                         value=i["id"],
@@ -1054,6 +1088,7 @@ class FeedbackView(discord.ui.View):
                         description=_clip("復習: " + (i.get("meaning") or "")),
                     )
                     for i in reviewed
+                    if i["id"] not in again
                 ],
                 min_values=0,
             )
@@ -1496,6 +1531,7 @@ class Feedback:
             view=FeedbackView(
                 record, interaction.user.id, submit, compact=compact, request_support=request_support if self.explain else None,
                 notify=(lambda text: channel.send(f"<@{interaction.user.id}> {text}")) if channel is not None else None,
+                previous_sooner=ledger.previous_sooner(record),
             ),
             ephemeral=True,
         )
