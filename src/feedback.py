@@ -262,6 +262,15 @@ class Ledger:
                 out.append(event)
         return out
 
+    def previous_sooner(self, record: "Record") -> list[str]:
+        """前のレッスン (``record`` より前で、いちばん新しいフィードバックのあるレッスン) で「練習が足りなかった・言えなかった」に選んだ項目
+        (language-learning-audio #579: 難しい項目は、続けて選ぶかどうかで何日か続けて出すかが決まる). 同じレッスンへの送り直しは最後のもの."""
+        earlier = [e for e in self.events() if isinstance(e.get("lesson"), int) and e["lesson"] < record.lesson and isinstance(e.get("sooner"), list)]
+        if not earlier:
+            return []
+        last = max(e["lesson"] for e in earlier)
+        return [i for i in [e for e in earlier if e["lesson"] == last][-1]["sooner"] if isinstance(i, str)]
+
     def export(self, ref: str | int | None, out_dir: Path) -> Path | None:
         """その記録へのフィードバックと記録一式を zip にする (GitHub や外部の分析用)."""
         record = self.load(ref)
@@ -327,9 +336,10 @@ class Record:
         """今日の新出 (同じ id は 1 つ, #78)."""
         return newlist.unique_items(list(self.plan.get("new_items", [])))
 
-    def reviewed_choices(self, limit: int) -> list[dict]:
+    def reviewed_choices(self, limit: int, first: list[str] | None = None) -> list[dict]:
         """新出以外で、このレッスンで言わせた (recall / connect / generative の問いに入った) 項目. 未解決 (open) の項目を先に、
         あとはレッスンで最初に問われた順に、``limit`` 件まで (language-learning-audio, lesson 28: 復習で言えなかった表現を選べなかった).
+        ``first`` (前のレッスンのフィードバックで選んだ項目) は、そのさらに前に出す (#579).
         対象は問いから決める: reviewed_items (復習に選ばれた項目) だけでは、つなぎの問いの «Hæ.» や文の中の «japönsku» が抜ける (#151 review).
         説明 (target) のない id は出さない (exercise_items のない古い plan). 新出は含めない (それは new_items の欄)."""
         if limit <= 0:
@@ -343,7 +353,9 @@ class Record:
                     if i not in new and i in described and i not in asked:
                         asked.append(i)
         open_ids = set(self.plan.get("open_items") or [])
-        order = [i for i in asked if i in open_ids] + [i for i in asked if i not in open_ids]
+        marked = set(first or [])  # language-learning-audio #579: chosen in the previous lesson's feedback, so they can be chosen again at once
+        order = ([i for i in asked if i in marked] + [i for i in asked if i in open_ids and i not in marked]
+                 + [i for i in asked if i not in open_ids and i not in marked])
         return [described[i] for i in order[:limit]]
 
     def asked_more(self, shown: set[str] | frozenset[str]) -> list[tuple[dict, float]]:
@@ -1013,7 +1025,9 @@ class FeedbackView(discord.ui.View):
         compact: bool = False,
         request_support: Callable[[discord.Interaction, dict], Awaitable[None]] | None = None,
         notify: Callable[[str], Awaitable[Any]] | None = None,
+        previous_sooner: list[str] | None = None,
     ) -> None:
+        """previous_sooner: 前のレッスンのフィードバックで「言えなかった」に選んだ項目 (``Ledger.previous_sooner``). 一覧のいちばん上に出す."""
         super().__init__(timeout=900)
         self.record = record
         self.owner_id = owner_id
@@ -1025,7 +1039,8 @@ class FeedbackView(discord.ui.View):
         self.submitted = False  # 記録が済んだ: 開いたままの「他の表現を追加」は、もう加えない (review of #240)
         self.answers = Answers()
         new = record.new_items()[:25]
-        reviewed = record.reviewed_choices(25 - len(new))
+        again = set(previous_sooner or [])
+        reviewed = record.reviewed_choices(25 - len(new), first=list(again))
         # language-learning-audio #585: the items the lesson asked that the select cannot hold (Discord: 25 options), chosen in
         # «他の表現を追加» (``MoreSoonerView``). ``answers.sooner`` is always the select's choices and these together
         self.picked: list[str] = []  # the select's own choices
@@ -1039,6 +1054,17 @@ class FeedbackView(discord.ui.View):
                 "sooner",
                 "練習が足りなかった・言えなかった表現（新出・復習、複数可・なければ選ばなくてOK）",
                 [
+                    # language-learning-audio #579: chosen in the previous lesson's feedback, first, so the learner can choose it again
+                    # (a hard item is kept coming for as many days as it is chosen)
+                    discord.SelectOption(
+                        label=_clip(i.get("target") or i["id"]),
+                        value=i["id"],
+                        description=_clip("前回も選んだ: " + (i.get("meaning") or "")),
+                    )
+                    for i in reviewed
+                    if i["id"] in again
+                ]
+                + [
                     discord.SelectOption(
                         label=_clip(i.get("target") or i["id"]),
                         value=i["id"],
@@ -1054,6 +1080,7 @@ class FeedbackView(discord.ui.View):
                         description=_clip("復習: " + (i.get("meaning") or "")),
                     )
                     for i in reviewed
+                    if i["id"] not in again
                 ],
                 min_values=0,
             )
@@ -1496,6 +1523,7 @@ class Feedback:
             view=FeedbackView(
                 record, interaction.user.id, submit, compact=compact, request_support=request_support if self.explain else None,
                 notify=(lambda text: channel.send(f"<@{interaction.user.id}> {text}")) if channel is not None else None,
+                previous_sooner=ledger.previous_sooner(record),
             ),
             ephemeral=True,
         )
