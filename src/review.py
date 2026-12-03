@@ -38,6 +38,9 @@ REVIEW_INTRO = (
 )
 SCENE_INTRO = "続けて場面カードが{n}枚"
 BONUS_NOTE = "聞いただけの文です。言えたらボーナス（言えなくて大丈夫）"
+# language-learning-audio #666: アイスランド語の指示は、聞いてわかればよい. 🔊 があれば、答えの前は文字を出さずに聞かせる
+# (場面カードの相手の言葉と同じ, #176 review). 問いの最後の行がその文
+LISTEN_HINT = "🔊 で聞いて、意味を声に出して言ってから「答えを見る」"
 READING_INTRO = (
     "続けて「読んでみよう」が{n}枚あります（書いてあるものを声に出して読んでみる。"
     "レッスンに出ていない言葉もあるので、うまく読めなくても大丈夫）。"
@@ -111,6 +114,11 @@ class ReviewSession:
         """今が読みカードならそのカード."""
         kind, n = self._step()
         return self.cards[n] if kind == "card" else None
+
+    def current_question(self) -> Entry | None:
+        """今が問いならその問い."""
+        kind, n = self._step()
+        return self.entry(n) if kind == "question" else None
 
     def rate(self, result: str) -> None:
         if result not in RESULTS and result != SEEN:
@@ -212,10 +220,14 @@ class ReviewSession:
             text = reading.render_card(card, n, len(self.cards), revealed, speak)
         else:
             e = self.entry(len(self.results))
+            prompt = e.prompt
+            if e.listen and speak and not revealed:
+                heard = prompt.rstrip().removesuffix(e.listen).rstrip()
+                prompt = heard + "\n" + LISTEN_HINT
             text = (
                 (
                     f"**振り返り {len(self.results) + 1}/{len(self.keys)}**"
-                    f"（レッスン{e.source_lesson}）\n{e.prompt}"
+                    f"（レッスン{e.source_lesson}）\n{prompt}"
                 )
                 + (f"\n{BONUS_NOTE}" if e.bonus else "")
                 + (f"\n答え: **{e.answer}**" if revealed else "")
@@ -353,14 +365,20 @@ class ReviewView(discord.ui.View):
 
     def _speak_target(self) -> dict | None:
         """🔊 で読み上げるもの. 場面カードは答えの前は相手の言葉、後は答えの例.
-        読みカードは答えの後だけ (先に聞くと読む練習にならない). 問いにはない."""
+        読みカードは答えの後だけ (先に聞くと読む練習にならない). 問いは聞かせる文 (listen) のあるものだけ、
+        答えの前も後も (language-learning-audio #666: アイスランド語の指示を聞いて意味を答える)."""
         if self.speak is None:
             return None
         scene = self.session.current_scene()
         if scene is not None:
             return scenes.speak_target(scene, self.revealed)
         card = self.session.current_card()
-        return card if card is not None and self.revealed else None
+        if card is not None:
+            return card if self.revealed else None
+        question = self.session.current_question()
+        if question is None or not question.listen:
+            return None
+        return {"text": question.listen}
 
     def _show(self, revealed: bool) -> None:
         """答えの前は「答えを見る」、答えの後は評価ボタン. 読み上げるものがあれば 🔊 も."""
@@ -418,6 +436,11 @@ class ReviewView(discord.ui.View):
             if not self.revealed:
                 return f"🔊 {head}（相手の音声）"
             return f"🔊 {head}（答えの例）「{target['text']}」"
+        if self.session.current_question() is not None:
+            head = f"振り返り {len(self.session.results) + 1}/{len(self.session.keys)}"
+            if not self.revealed:
+                return f"🔊 {head}（指示の音声）"  # 答えの前は聞き取る練習: 文字は書かない (場面カードと同じ)
+            return f"🔊 {head}「{target['text']}」"
         head = f"読んでみよう {len(self.session.card_results) + 1}/{len(self.session.cards)}"
         return f"🔊 {head}「{target['text']}」"
 
