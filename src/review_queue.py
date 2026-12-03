@@ -64,6 +64,13 @@ def _literal(q: dict) -> str:
     return literal.strip() if isinstance(literal, str) else ""
 
 
+def _listen(q: dict) -> str:
+    """language-learning-audio #666: the line the card plays before the answer (an instruction in Icelandic, asked for what it means); "" for any
+    other question, and from an older plan."""
+    listen = q.get("listen")
+    return listen.strip() if isinstance(listen, str) else ""
+
+
 @dataclass
 class Entry:
     items: list[str]
@@ -87,6 +94,8 @@ class Entry:
     also: list[str] = field(default_factory=list)
     # language-learning-audio #627: 答えの直訳 (意味と言葉が違う項目だけ). 答えと一緒に見せ、問いには載せない (先に見せると答えがわかってしまう)
     literal: str = ""
+    # language-learning-audio #666: 🔊 で聞かせる文 (アイスランド語の指示. 意味を答える問い). ほかの問いは ""
+    listen: str = ""
 
     def tier(self, today: date) -> int:
         """小さいほど先に出す. 期限前は 5.
@@ -161,7 +170,7 @@ BACKLOG_MAX = 100
 # 含まれた / 同じ答えの問いが一つにまとまった / 家のない部分が復習から外れた / 手がかりが答えそのものの問いが外れた #277)
 DROPPING = ("beside_whole", "same_answer", "no_home", "trivial")
 # キューを audiolesson refine-review で一度整えた印 (保存する). 規則が変わったら上げて、もう一度整える
-REFINE_VERSION = 6  # 4: 変換問題に元の文を復元する。5: 答えに女性形・男性形のある問いに、期待する形を書く (language-learning-audio#375)。6: パターンだけで保存した文にも形を書き、話しかける相手に一致する文 («Ertu þreytt?») には書かず、答えも意味どおりの形に直す (language-learning-audio#385)。対応するLLA修正の導入後に上げる。
+REFINE_VERSION = 7  # 4: 変換問題に元の文を復元する。5: 答えに女性形・男性形のある問いに、期待する形を書く (language-learning-audio#375)。6: パターンだけで保存した文にも形を書き、話しかける相手に一致する文 («Ertu þreytt?») には書かず、答えも意味どおりの形に直す (language-learning-audio#385)。7: 言う問いとして入っている指示を、聞いて意味を答える問いに直す (部分と一緒の問いも. language-learning-audio#666)。対応するLLA修正の導入後に上げる。
 
 
 def _norm(text: str) -> str:
@@ -498,6 +507,7 @@ class ReviewQueue:
                         bonus=True,
                         also=_also(q),
                         literal=_literal(q),
+                        listen=_listen(q),
                     )
                     bonus_added += 1
                     added += 1
@@ -509,6 +519,7 @@ class ReviewQueue:
                 if q.get("answer"):
                     entry.also = _also(q)  # the plan's answer and its other right answers go together (none from an older plan)
                     entry.literal = _literal(q)
+                    entry.listen = _listen(q)  # language-learning-audio #666: and what the card plays (an instruction asked for what it means)
                 entry.prompt = q.get("prompt") or entry.prompt
                 entry.answer = q.get("answer") or entry.answer
                 continue
@@ -525,6 +536,7 @@ class ReviewQueue:
                 due=due,
                 also=_also(q),
                 literal=_literal(q),
+                listen=_listen(q),
             )
             queued.update(items)
             added += 1
@@ -592,6 +604,7 @@ class ReviewQueue:
                     due=min(r.due for r in mine) or today.isoformat(),
                     also=_also(q),
                     literal=_literal(q),
+                    listen=_listen(q),
                 )
                 self.entries[key] = entry
                 changed += 1
@@ -599,11 +612,12 @@ class ReviewQueue:
                 if r.due and (not entry.due or r.due < entry.due):
                     entry.due = r.due
                 entry.open = entry.open or r.open
-            if rewrite and (entry.prompt, entry.answer) != (prompt, answer):
+            # language-learning-audio #666: an instruction queued as a line to say is asked for what it means, its line played
+            if rewrite and (entry.prompt, entry.answer, entry.listen) != (prompt, answer, _listen(q)):
                 if entry.answer != answer:
                     entry.also = _also(q)  # another answer: the old one's other right answers are not this one's (review of #246)
                     entry.literal = _literal(q)  # and its own words are not this one's (#627)
-                entry.prompt, entry.answer = prompt, answer
+                entry.prompt, entry.answer, entry.listen = prompt, answer, _listen(q)
                 changed += 1
             if entry.answer == answer and "literal" in q:
                 entry.literal = _literal(q)  # #627: the answer's own words reach a question queued before they were authored
@@ -613,8 +627,9 @@ class ReviewQueue:
 
     def refresh_wording(self, fresh: dict[str, dict]) -> int:
         """1 項目だけの問い (キーが項目 ID) のうち、古くなったものだけ今の言い方 (``fresh`` = {ID: {"prompt",
-        "answer", "cues"}}, audiolesson questions の出力) に置き換える. 古いのは (1) 聞けない問い (波括弧が残る)、
-        (2) 答えが今の答えと同じ (= 単語だけを聞く問い) で、問い方が今の言い方 (cues) のどれでもないもの.
+        "answer", "cues", "listen"}}, audiolesson questions の出力) に置き換える. 古いのは (1) 聞けない問い (波括弧が残る)、
+        (2) 答えが今の答えと同じ (= 単語だけを聞く問い) で、問い方が今の言い方 (cues) のどれでもないもの、
+        (3) 聞かせる文 (listen) が今と違うもの: 問いの種類が変わった (language-learning-audio #666: 言う指示が、聞いて意味を答える問いに).
         1 項目をキーにした文の問い (答えが文) は、文で復習する原則 (§9) と plan の言い方 (#73) のまま残す.
         期限・結果・source_lesson・open はそのまま. 直した数を返す."""
         changed = 0
@@ -634,13 +649,15 @@ class ReviewQueue:
             # 聞けない問いは文の答えでも言い直す (そのままでは出せない. 普通は次の plan の B3 が先に直す).
             # cues が無い (古い LLA) ときは、今の問い方を知らないので、聞けない問いだけ直す
             stale_bare = bool(cues) and e.answer == answer and e.prompt not in cues
-            if not (unaskable(e) or stale_bare):
+            # an older LLA says nothing of listen: nothing to compare, the card stays as it is
+            listen = _listen(now) if "listen" in now else e.listen
+            if not (unaskable(e) or stale_bare or e.listen != listen):
                 continue
-            if (e.prompt, e.answer) != (prompt, answer):
+            if (e.prompt, e.answer, e.listen) != (prompt, answer, listen):
                 if e.answer != answer:
                     e.also = _also(now)  # the answer and its other right answers change together (review of #246)
                     e.literal = _literal(now)
-                e.prompt, e.answer = prompt, answer
+                e.prompt, e.answer, e.listen = prompt, answer, listen
                 changed += 1
         return changed
 
