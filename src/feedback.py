@@ -471,14 +471,42 @@ def build_event(record: Record, answers: Answers, user: str, now: datetime) -> d
     }
 
 
+# language-learning-audio (the owner, after lesson 80: «自動文法解説がイマイチ»): the explanations made things up («nágranni minn» in English word
+# order, «Mér er gaman» as an idiom, a scene no lesson has, case names). They build on what the course says of each item (plan.json's
+# ``facts``, ``facts_lines``), and say nothing about Icelandic they are not sure of
+GROUNDING_RULES = (
+    "「教材の情報」があれば、それを土台に説明してください。そこにない文法上の主張（語順、語形の理由、慣用句）は確かなものだけを書き、"
+    "少しでも不確かなら書かずに「ネイティブに確かめてください」と添えてください。"
+    "格・性・数の文法用語（主格、与格、男性名詞など）は使わず、「«hann» の言葉」「«hún»・«það» の言葉」「前の小さな語で形が決まる」のように言ってください。"
+    "場面は教材の場面を使い、新しく作らないでください。"
+    "どの表現にも言える一般的な覚え方（繰り返す、リズムで覚える、など）は書かないでください。"
+    "英語や日本語との語順の比較は、確かなときだけにしてください。"
+)
+
 EXPLAIN_SYSTEM = (
     "あなたは、アイスランド旅行の準備をしている日本語話者の大人に、アイスランド語を教える先生です。"
     "音声レッスンのあとで学習者が「練習が足りなかった」と選んだ表現を、日本語で短く解説してください。"
-    "表現ごとに、意味と、旅行者がその表現を言いそうな具体的な場面を一つ。"
+    "表現ごとに、意味と、その表現を使う場面を一つ（教材の場面があればそれ）。"
     "理由に「発音しにくい」「聞き取りにくい」があれば、その表現の音のつながりや、聞き取りのコツを一言。"
     "「意味・使う場面が浮かばない」があれば場面を丁寧に。実際には言いそうにない組み合わせなら、そうはっきり書いてください。"
     "全体で 1200 字以内、見出しは表現そのもの。"
+    + GROUNDING_RULES
 )
+
+
+def facts_lines(item: dict) -> list[str]:
+    """What the course says of an item (language-learning-audio's plan.json ``facts``), as lines the explanation builds on; [] from an older plan."""
+    facts = item.get("facts") or {}
+    out = []
+    if facts.get("literal"):
+        out.append(f"教材の情報・直訳: {facts['literal']}")
+    if facts.get("why"):
+        out.append(f"教材の情報・形の理由: {facts['why']}")
+    for word, line in (facts.get("like") or {}).items():
+        out.append(f"教材の情報・同じ形のお手本: «{word}» は «{line}» と同じ形")
+    if facts.get("situation"):
+        out.append(f"教材の情報・場面: {facts['situation']}")
+    return out
 
 
 def explain_messages(record: "Record", answers: "Answers", skip: set[str] | frozenset[str] = frozenset()) -> list[dict]:
@@ -488,7 +516,12 @@ def explain_messages(record: "Record", answers: "Answers", skip: set[str] | froz
     chosen = [items.get(i) or {"id": i} for i in dict.fromkeys(answers.sooner) if i not in skip]
     if not chosen:
         return []
-    lines = [f"・{c.get('target') or c['id']}（{c.get('meaning') or ''}）" for c in chosen]
+    lines = []
+    for c in chosen:
+        lines.append(f"・{c.get('target') or c['id']}（{c.get('meaning') or ''}）")
+        lines += [f"  {line}" for line in facts_lines(c)]
+        if sents := lesson_sentences(record, c["id"], limit=1):
+            lines.append(f"  レッスンで使った文: {sents[0]}")
     reasons = [REASONS[r] for r in answers.reasons if r in REASONS]
     user = "選んだ表現:\n" + "\n".join(lines) + "\n難しかった理由: " + ("、".join(reasons) if reasons else "（選んでいない）")
     return [{"role": "system", "content": EXPLAIN_SYSTEM}, {"role": "user", "content": user}]
@@ -504,6 +537,7 @@ SUPPORT_SYSTEM = (
     "レッスンで使った文があれば、その文で説明してください。"
     "「もっと詳しく」と頼まれたら前の解説を踏まえて詳しく、「別の説明で」と頼まれたら前の解説とは別の角度で説明してください。"
     "全体で 1200 字以内、見出しは表現そのもの。"
+    + GROUNDING_RULES
 )
 SUPPORT_OTHER = "_other"  # 選択肢にない表現: 質問欄に書いてもらう
 SUPPORT_FOLLOW = {"more": "もっと詳しく", "other": "別の説明で"}
@@ -572,6 +606,8 @@ def support_messages(record: "Record", request: dict, previous: str = "") -> lis
     lines = [f"表現: {head}", f"種類: {SUPPORT_KINDS.get(request['kind'], request['kind'])}"]
     if request["item_id"] != SUPPORT_OTHER and (sents := lesson_sentences(record, request["item_id"])):
         lines.append("レッスンで使った文: " + " / ".join(sents))
+    if request["item_id"] != SUPPORT_OTHER:
+        lines += facts_lines(record.items().get(request["item_id"]) or {})
     if request["kind"] == "grammar" and (frames := case_frames_context(record.plan)):
         lines.append(frames)
     if request.get("question"):
