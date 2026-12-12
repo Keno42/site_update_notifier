@@ -25,7 +25,7 @@ submodule (`external/language-learning-audio`) として取り込み、Discord �
    （「Discord 振り返り: 次回 15問（確認待ち 43件: 未出題 …・1回 …・言えた×2+ …）」のように次回の見通しと、
    確認待ちの内訳も添える。内訳は `/lesson-week` と、レッスンの記録の `review_backlog.json` にも残る。#123）
 4. 生成物を消す（残るのは `learner.json`、振り返りキュー `pending_review.json`、場面カード・読みカードの
-   予定 `scene_queue.json` / `reading_queue.json`、フィードバック用のレッスンの記録 `lesson_manifests/` と
+   予定 `scene_queue.json` / `reading_queue.json`、聞き取りカードの記録 `listen_log.jsonl`、フィードバック用のレッスンの記録 `lesson_manifests/` と
    `lesson_feedback.jsonl`）
 
 **生成に失敗したとき**（#110, #111, #116）:
@@ -158,6 +158,19 @@ language-learning-audio の auto モード（`generate --auto`）で動き、報
 - **準備状況**: `LESSON_READINESS_DAYS` 日ごと（既定 7 日）に、レッスンの投稿へ場面ごとの状況を添える。
   準備OK（その場面のカードが全部出題でき、最後の評価がどれも言えた）・練習中・未学習（まだ 1 枚も
   出題できない）の数を Tier A / B ごとに。前回添えた日は `readiness_reminder.json`
+
+#### 聞き取りカード（language-learning-audio #672）
+
+現地の人の言うことが分かるか（O2）を、自己評価ではなく最初のタップで測る（`src/listening.py`）。
+
+- 場面カードの枠のうち 1 枚が、まだ出していない聞き取りカードになる（振り返りは増えない）。カードは
+  `audiolesson listen-cards --learner` の JSON: 済んだテーマのレベルの相手の言葉で、レッスンでまだ聞いていない言い方のもの
+  （数を言う文と、信頼チェックで止まる文は出ない）
+- 🔊 で聞く（選ぶ前は文字を出さない）→ 意味を 4 つから番号のボタンで選ぶ → 文字と意味と正誤 →「次へ」
+- 最初のタップは答えを見せる前に `listen_log.jsonl` に残す（日付・カード ID・テーマ・見せた選択肢と正解の番号・選んだ番号・正誤・未習の語の数・選ぶ前に 🔊 の音声が届いたか）。正答率に数えるのは、音声が届いてから選んだタップだけ（🔊 を押さなかった、音声を作れなかった、🔊 がなく文字を読んだタップは数えない）。
+  一度出したカードは二度と出さない（自分の予定は持たない）。結果は音声レッスン側には報告しない
+- 準備状況に、過去 `LESSON_READINESS_DAYS` 日の最初のタップの正答率（テーマ別）を 1 行添える。
+  language-learning-audio がこのコマンドを持たない版なら、聞き取りカードは出ない
 
 #### 「読んでみよう」（読みカード、language-learning-audio #133）
 
