@@ -117,14 +117,15 @@ class ReviewSession:
         scene = self.current_scene()
         return scene if scene is not None and scene.get("kind") == listening.KIND else None
 
-    def tap(self, chosen: int) -> None:
-        """聞き取りカードの最初のタップ: 答えを見せる前に記録する. 二度目からは変えない."""
+    def tap(self, chosen: int, heard: bool = True) -> None:
+        """聞き取りカードの最初のタップ: 答えを見せる前に記録する. 二度目からは変えない. heard: 🔊 があった (なければ
+        文字を読んで選んだので、聞き取りの正答率には数えない)."""
         card = self.current_listen()
         if card is None or self.tapped is not None:
             return
         self.tapped = chosen
         if self.listen_path is not None:
-            listening.record_tap(self.listen_path, card, chosen, self.today)
+            listening.record_tap(self.listen_path, card, chosen, self.today, heard)
 
     def current_card(self) -> dict | None:
         """今が読みカードならそのカード."""
@@ -461,7 +462,7 @@ class ReviewView(discord.ui.View):
             if self.is_finished() or len(self.session.results) != step or self.session.current_listen() is None:
                 await interaction.response.send_message(STALE_RATING, ephemeral=True)
                 return
-            self.session.tap(chosen)  # 答えを見せる前に記録
+            self.session.tap(chosen, heard=self.speak is not None)  # 答えを見せる前に記録. 🔊 がなければ読んで選んだ印
             self._show(revealed=True)
             await interaction.response.edit_message(
                 content=self.session.render(revealed=True, speak=self.speak is not None), view=self

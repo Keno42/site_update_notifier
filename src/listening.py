@@ -61,12 +61,14 @@ def pick(deck: list[dict], log: list[dict]) -> dict | None:
     return min(fresh, key=lambda c: (per_theme.get(c.get("theme", ""), 0), deck.index(c)))
 
 
-def record_tap(path: Path, card: dict, chosen: int, today: date) -> None:
-    """最初のタップを 1 行足す (答えを見せる前). 書けなくても振り返りは止めない."""
+def record_tap(path: Path, card: dict, chosen: int, today: date, heard: bool = True) -> None:
+    """最初のタップを 1 行足す (答えを見せる前). heard: 🔊 で聞いて選んだ (False: 🔊 がなく文字を読んで選んだ:
+    聞き取りの正答率には数えない). 書けなくても振り返りは止めない."""
     rec = {
         "date": today.isoformat(),
         "id": card["id"],
         "theme": card.get("theme", ""),
+        "heard": heard,
         "chosen": chosen,
         "right": chosen == card["answer"],
         # 見せた選択肢そのもの: カリキュラムが変わって同じ ID のカードの選択肢が変わっても、この記録は同じに読める (#750 review)
@@ -103,12 +105,13 @@ def render(card: dict, n: int, total: int, chosen: int | None, speak: bool) -> s
 
 
 def weekly_line(log: list[dict], today: date, days: int = 7) -> str:
-    """過去 days 日の最初のタップの正答率 (テーマ別). 1 枚もなければ空."""
+    """過去 days 日の最初のタップの正答率 (テーマ別). 文字を読んで選んだタップ (heard が False) は数えない:
+    聞き取りの指標なので (#284 review). 1 枚もなければ空."""
     since = today - timedelta(days=days)
     recent = []
     for r in log:
         try:
-            if date.fromisoformat(r["date"]) > since:
+            if date.fromisoformat(r["date"]) > since and r.get("heard", True):
                 recent.append(r)
         except (KeyError, TypeError, ValueError):
             continue

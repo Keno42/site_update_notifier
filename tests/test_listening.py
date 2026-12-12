@@ -77,6 +77,33 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(weekly_line(log, D), "👂 **聞き取りカード**（過去7日）: 最初のタップで正解 2/3（cafe 1/2・hotel 1/1）")
         self.assertEqual(weekly_line([], D), "")
 
+    def test_a_tap_made_by_reading_is_not_counted(self):
+        log = [
+            {"date": (D - timedelta(days=1)).isoformat(), "theme": "cafe", "right": False, "heard": True},
+            {"date": (D - timedelta(days=1)).isoformat(), "theme": "cafe", "right": True, "heard": False},
+        ]
+        self.assertEqual(weekly_line(log, D), "👂 **聞き取りカード**（過去7日）: 最初のタップで正解 0/1（cafe 0/1）")
+        self.assertEqual(weekly_line(log[1:], D), "", "read, not heard: no listening score")
+
+    def test_without_speech_the_tap_is_marked_as_read(self):
+        async def scenario(td):
+            s = session_with(td, [listen_card()])
+
+            async def noop(*_):
+                pass
+
+            view = ReviewView(s, 1, noop, noop, speak=None)
+            for _ in QUESTIONS:
+                await {b.label: b for b in view.children}["答えを見る"].callback(FakeInteraction())
+                await {b.label: b for b in view.children}["言えた"].callback(FakeInteraction())
+            await {b.label: b for b in view.children}["2"].callback(FakeInteraction())
+            return read_log(s.listen_path)
+
+        with tempfile.TemporaryDirectory() as td:
+            logged = asyncio.run(scenario(td))
+        self.assertEqual([(r["right"], r["heard"]) for r in logged], [(True, False)])
+        self.assertEqual(weekly_line(logged, D), "")
+
 
 class SessionTests(unittest.TestCase):
     def test_the_first_tap_is_kept_before_the_answer_and_the_card_has_no_schedule(self):
