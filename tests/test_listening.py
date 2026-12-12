@@ -118,6 +118,7 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(after, ["次へ", "🔊"])
             self.assertEqual(spoken, [CARD["say"]])
             self.assertEqual([(r["id"], r["chosen"], r["right"], r["unknown_words"]) for r in logged], [(CARD["id"], 0, False, 1)])
+            self.assertEqual((logged[0]["choices"], logged[0]["answer"]), (CARD["choices"], 1), "the choices shown are kept with the tap")
             self.assertTrue(s.done)
             self.assertEqual(s.scene_results[-1], "failed")
             self.assertNotIn(CARD["id"], CardQueue.load(s.scene_path).cards, "no schedule of its own: asked once")

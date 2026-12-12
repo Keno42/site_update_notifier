@@ -1,7 +1,7 @@
 """聞き取りカード (language-learning-audio #672): 相手の言葉を、レッスンでまだ聞いていない言い方で聞いて、意味を 4 つから選ぶ.
 
 自己評価では偏りやすい「現地の人の言うことが分かるか」(O2) を、最初のタップで測る. カードは ``audiolesson listen-cards`` の
-JSON をその場で読み、場面カードの枠を 1 つ使う. 最初のタップは答えを見せる前に listen_log.jsonl に残し、同じカードは二度と
+JSON をその場で読み、場面カードの枠を 1 つ使う. 最初のタップは見せた選択肢とともに答えを見せる前に listen_log.jsonl に残し、同じカードは二度と
 出さない (自分の予定は持たない). 結果は音声レッスン側 (learner.json) には報告しない. 週に一度、過去 7 日の正答率を準備状況に添える.
 """
 
@@ -69,6 +69,10 @@ def record_tap(path: Path, card: dict, chosen: int, today: date) -> None:
         "theme": card.get("theme", ""),
         "chosen": chosen,
         "right": chosen == card["answer"],
+        # 見せた選択肢そのもの: カリキュラムが変わって同じ ID のカードの選択肢が変わっても、この記録は同じに読める (#750 review)
+        "choices": list(card["choices"]),
+        "answer": card["answer"],
+        "choices_key": card.get("choices_key", ""),
         "unknown_words": len(card.get("unknown_words") or []),
     }
     try:
