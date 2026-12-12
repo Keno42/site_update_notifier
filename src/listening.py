@@ -62,8 +62,8 @@ def pick(deck: list[dict], log: list[dict]) -> dict | None:
 
 
 def record_tap(path: Path, card: dict, chosen: int, today: date, heard: bool = True) -> None:
-    """最初のタップを 1 行足す (答えを見せる前). heard: 🔊 で聞いて選んだ (False: 🔊 がなく文字を読んで選んだ:
-    聞き取りの正答率には数えない). 書けなくても振り返りは止めない."""
+    """最初のタップを 1 行足す (答えを見せる前). heard: このカードの音声が選ぶ前に届いた (False: 🔊 を押さなかった、
+    音声を作れなかった、🔊 がなく文字を読んだ: 聞き取りの正答率には数えない). 書けなくても振り返りは止めない."""
     rec = {
         "date": today.isoformat(),
         "id": card["id"],
@@ -106,7 +106,7 @@ def render(card: dict, n: int, total: int, chosen: int | None, speak: bool) -> s
 
 def weekly_line(log: list[dict], today: date, days: int = 7) -> str:
     """過去 days 日の最初のタップの正答率 (テーマ別). 文字を読んで選んだタップ (heard が False) は数えない:
-    聞き取りの指標なので (#284 review). 1 枚もなければ空."""
+    聞き取りの指標なので、音声が届いてから選んだタップだけ (#284 review). 1 枚もなければ空."""
     since = today - timedelta(days=days)
     recent = []
     for r in log:

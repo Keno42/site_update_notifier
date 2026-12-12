@@ -74,6 +74,8 @@ class ReviewSession:
     _shown_at: float | None = field(default=None, repr=False)
     _snapshot: dict[str, Entry] = field(default_factory=dict, repr=False)
     tapped: int | None = field(default=None, repr=False)  # 今の聞き取りカードで最初に選んだ番号 (選ぶ前は None)
+    # 今の聞き取りカードの音声を、選ぶ前に届けられたか: 届いたときだけ、そのタップを聞き取りとして数える (#284 review)
+    listen_played: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         self._shown_at = self.clock()
@@ -168,6 +170,7 @@ class ReviewSession:
                 queue.save(path)
         self.results.append(result)
         self.tapped = None
+        self.listen_played = False
 
     def timing_record(self, now: datetime, finished: bool) -> dict:
         """所要時間の記録 (答えた分だけ). 1 つに IDLE_CAP_S を超えた分は数えない (capped は
@@ -462,7 +465,8 @@ class ReviewView(discord.ui.View):
             if self.is_finished() or len(self.session.results) != step or self.session.current_listen() is None:
                 await interaction.response.send_message(STALE_RATING, ephemeral=True)
                 return
-            self.session.tap(chosen, heard=self.speak is not None)  # 答えを見せる前に記録. 🔊 がなければ読んで選んだ印
+            # 答えを見せる前に記録. 聞き取りに数えるのは、このカードの音声が選ぶ前に届いたときだけ (🔊 を押さない・作れなかったら数えない)
+            self.session.tap(chosen, heard=self.session.listen_played)
             self._show(revealed=True)
             await interaction.response.edit_message(
                 content=self.session.render(revealed=True, speak=self.speak is not None), view=self
@@ -505,12 +509,16 @@ class ReviewView(discord.ui.View):
         if self.is_finished() or card is None or self.speak is None:
             return
         label = self._speak_label(card)
+        step = len(self.session.results)
+        before_tap = self.session.current_listen() is not None and self.session.tapped is None
         await interaction.response.defer(ephemeral=True, thinking=True)
         try:
             async with self.speak(card) as mp3:
                 await interaction.followup.send(
                     label, file=discord.File(mp3, filename="reading.mp3"), ephemeral=True
                 )
+            if before_tap and len(self.session.results) == step and self.session.tapped is None:
+                self.session.listen_played = True  # 聞き取りカードの音声が、選ぶ前に届いた
         except Exception as e:
             logging.warning(f"カードの音声を作れませんでした ({type(e).__name__})")
             await interaction.followup.send("音声を作れませんでした。", ephemeral=True)

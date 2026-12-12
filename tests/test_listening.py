@@ -85,6 +85,40 @@ class WeeklyTests(unittest.TestCase):
         self.assertEqual(weekly_line(log, D), "👂 **聞き取りカード**（過去7日）: 最初のタップで正解 0/1（cafe 0/1）")
         self.assertEqual(weekly_line(log[1:], D), "", "read, not heard: no listening score")
 
+    def tap_with_speech(self, press: bool, fails: bool = False) -> list[dict]:
+        async def scenario(td):
+            s = session_with(td, [listen_card()])
+
+            async def noop(*_):
+                pass
+
+            @contextlib.asynccontextmanager
+            async def speak(card):
+                if fails:
+                    raise RuntimeError("no voice")
+                mp3 = Path(td) / "x.mp3"
+                mp3.write_bytes(b"ID3")
+                yield mp3
+
+            view = ReviewView(s, 1, noop, noop, speak=speak)
+            for _ in QUESTIONS:
+                await {b.label: b for b in view.children}["答えを見る"].callback(FakeInteraction())
+                await {b.label: b for b in view.children}["言えた"].callback(FakeInteraction())
+            if press:
+                await {b.label: b for b in view.children}["🔊"].callback(FakeInteraction())
+            await {b.label: b for b in view.children}["2"].callback(FakeInteraction())
+            return read_log(s.listen_path)
+
+        with tempfile.TemporaryDirectory() as td:
+            return asyncio.run(scenario(td))
+
+    def test_a_tap_counts_as_listening_only_after_the_audio_reached_the_learner(self):
+        self.assertEqual([r["heard"] for r in self.tap_with_speech(press=True)], [True])
+        self.assertEqual([r["heard"] for r in self.tap_with_speech(press=False)], [False], "🔊 never pressed: a guess or a read")
+        failed = self.tap_with_speech(press=True, fails=True)
+        self.assertEqual([r["heard"] for r in failed], [False], "the audio could not be made")
+        self.assertEqual(weekly_line(failed, D), "")
+
     def test_without_speech_the_tap_is_marked_as_read(self):
         async def scenario(td):
             s = session_with(td, [listen_card()])
