@@ -36,6 +36,7 @@ from discord import app_commands
 from . import (
     feedback,
     levers,
+    listening,
     newlist,
     reading,
     scenes,
@@ -166,6 +167,10 @@ class LessonConfig:
 
     def scene_path(self, name: str) -> Path:
         return self.user_dir(name) / "scene_queue.json"
+
+    def listen_path(self, name: str) -> Path:
+        """聞き取りカードの最初のタップの記録 (language-learning-audio #672)."""
+        return self.user_dir(name) / listening.LISTEN_LOG
 
     def readiness_path(self, name: str) -> Path:
         return self.user_dir(name) / "readiness_reminder.json"
@@ -913,6 +918,7 @@ class Lessons:
                 scenes=picked_scenes,
                 scene_queue=sq,
                 scene_path=self.cfg.scene_path(name),
+                listen_path=self.cfg.listen_path(name),
             )
 
             async def finish(generate: bool) -> None:
@@ -985,14 +991,27 @@ class Lessons:
         channel: Any = None,
         size: usersettings.ReviewSize | None = None,
     ) -> tuple[CardQueue, list[dict]]:
-        """今回の場面カード (size.scene_cards 枚まで). 読みカードより先に枠を取る."""
+        """今回の場面カード (size.scene_cards 枚まで). 読みカードより先に枠を取る. そのうち 1 枚は、まだ出していない
+        聞き取りカードがあればそれ (language-learning-audio #672: 振り返りは増やさず、場面カードの枠を使う)."""
         size = size or self.cfg.review_size(self.cfg.minutes)
         sq = CardQueue.load(self.cfg.scene_path(name))
         n = self._card_room(queue, today, size.scene_cards, size=size)
         if n <= 0:
             return sq, []
+        listen = listening.pick(await self.listen_deck(name, channel), listening.read_log(self.cfg.listen_path(name)))
         deck = await self.scene_deck(name, channel)
-        return sq, sq.select(deck, today, n)
+        picked = sq.select(deck, today, n - 1 if listen is not None else n)
+        return sq, picked + ([listen] if listen is not None else [])
+
+    async def listen_deck(self, name: str, channel: Any = None) -> list[dict]:
+        """``audiolesson listen-cards`` の聞き取りカード (メモリ上だけ). 古い language-learning-audio でコマンドがなければ空."""
+        if not self.cfg.learner_path(name).exists():
+            return []
+        with trip.resolve(self.cfg.trip_path(name), channel) as (source, _):
+            args = ["listen-cards", self.cfg.curriculum, "--learner", str(self.cfg.learner_path(name)), "--known", self.cfg.known_for(name)]
+            if source is not None:
+                args += ["--trip", str(source.path)]
+            return await self._deck(args, listening.parse_listen, "聞き取りカード")
 
     async def pick_cards(
         self,
@@ -1404,6 +1423,9 @@ class Lessons:
         if last is not None and (today - last).days < self.cfg.readiness_days:
             return ""
         text = await self.readiness_text(name, source)
+        heard = listening.weekly_line(listening.read_log(self.cfg.listen_path(name)), today, self.cfg.readiness_days)
+        if heard:
+            text = f"{text}\n{heard}" if text else heard  # #672: 現地の人の言うことが分かるか、自己評価でない指標
         if text:
             path.write_text(json.dumps({"last": today.isoformat()}), "utf-8")
         return text

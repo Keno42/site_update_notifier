@@ -17,7 +17,7 @@ from typing import Awaitable, Callable
 
 import discord
 
-from . import reading, scenes
+from . import listening, reading, scenes
 from .interaction import (
     RATE_FAILED,
     SHOW_FAILED,
@@ -68,10 +68,12 @@ class ReviewSession:
     scenes: list[dict] = field(default_factory=list)
     scene_queue: CardQueue | None = None
     scene_path: Path | None = None
+    listen_path: Path | None = None  # language-learning-audio #672: 聞き取りカードの最初のタップの記録 (listen_log.jsonl)
     clock: Callable[[], float] = time.monotonic
     timings: list[tuple[str, float]] = field(default_factory=list)  # (種類, 秒)
     _shown_at: float | None = field(default=None, repr=False)
     _snapshot: dict[str, Entry] = field(default_factory=dict, repr=False)
+    tapped: int | None = field(default=None, repr=False)  # 今の聞き取りカードで最初に選んだ番号 (選ぶ前は None)
 
     def __post_init__(self) -> None:
         self._shown_at = self.clock()
@@ -110,6 +112,20 @@ class ReviewSession:
         kind, n = self._step()
         return self.scenes[n] if kind == "scene" else None
 
+    def current_listen(self) -> dict | None:
+        """今が聞き取りカード (language-learning-audio #672) ならそのカード."""
+        scene = self.current_scene()
+        return scene if scene is not None and scene.get("kind") == listening.KIND else None
+
+    def tap(self, chosen: int) -> None:
+        """聞き取りカードの最初のタップ: 答えを見せる前に記録する. 二度目からは変えない."""
+        card = self.current_listen()
+        if card is None or self.tapped is not None:
+            return
+        self.tapped = chosen
+        if self.listen_path is not None:
+            listening.record_tap(self.listen_path, card, chosen, self.today)
+
     def current_card(self) -> dict | None:
         """今が読みカードならそのカード."""
         kind, n = self._step()
@@ -143,11 +159,14 @@ class ReviewSession:
                 if kind == "scene"
                 else (self.cards, self.reading_queue, self.reading_path)
             )
-            if queue is not None and path is not None:
+            if kind == "scene" and cards[n].get("kind") == listening.KIND:
+                pass  # 聞き取りカードは自分の予定を持たない: 一度出したカードは二度と出さない (listen_log.jsonl)
+            elif queue is not None and path is not None:
                 # 場面カードも読みカードも最初の「言えた」を 3 日後から (#95, #132). 「読んでみよう」の「次へ」は「言えた」と同じ間隔
                 queue.record(cards[n]["id"], "ok" if result == SEEN else result, self.today, skip_first_ok=True)
                 queue.save(path)
         self.results.append(result)
+        self.tapped = None
 
     def timing_record(self, now: datetime, finished: bool) -> dict:
         """所要時間の記録 (答えた分だけ). 1 つに IDLE_CAP_S を超えた分は数えない (capped は
@@ -212,7 +231,10 @@ class ReviewSession:
         Discord がメッセージ単位で「開いた」状態を覚えていて、同じメッセージを次の問いに
         編集しても開いたままになるため、ボタンで出す. speak: 🔊 ボタンがある."""
         scene, card = self.current_scene(), self.current_card()
-        if scene is not None:
+        if scene is not None and scene.get("kind") == listening.KIND:
+            n = len(self.scene_results) + 1
+            text = listening.render(scene, n, len(self.scenes), self.tapped if revealed else None, speak)
+        elif scene is not None:
             n = len(self.scene_results) + 1
             text = scenes.render_scene(scene, n, len(self.scenes), revealed, speak)
         elif card is not None:
@@ -369,6 +391,9 @@ class ReviewView(discord.ui.View):
         答えの前も後も (language-learning-audio #666: アイスランド語の指示を聞いて意味を答える)."""
         if self.speak is None:
             return None
+        listen = self.session.current_listen()
+        if listen is not None:
+            return {"text": listen["say"]}  # 選ぶ前も後も相手の言葉 (#672)
         scene = self.session.current_scene()
         if scene is not None:
             return scenes.speak_target(scene, self.revealed)
@@ -384,7 +409,20 @@ class ReviewView(discord.ui.View):
         """答えの前は「答えを見る」、答えの後は評価ボタン. 読み上げるものがあれば 🔊 も."""
         self.clear_items()
         self.revealed = revealed
-        if revealed and self.session.current_card() is not None:
+        listen = self.session.current_listen()
+        if listen is not None and not revealed:
+            # 聞き取りカード (#672): 「答えを見る」の代わりに番号のボタン. 最初のタップが記録になる
+            for k in range(len(listen["choices"])):
+                pick: discord.ui.Button = discord.ui.Button(label=str(k + 1), style=discord.ButtonStyle.primary)
+                pick.callback = self._tap_callback(k, len(self.session.results))  # type: ignore[method-assign]
+                self.add_item(pick)
+        elif listen is not None:
+            # 選んだ後: 正誤はタップで決まっているので評価は聞かない. 「次へ」だけ
+            result = "ok" if self.session.tapped == listen["answer"] else "failed"
+            nxt_listen: discord.ui.Button = discord.ui.Button(label="次へ", style=discord.ButtonStyle.primary)
+            nxt_listen.callback = self._rate_callback(result, len(self.session.results))  # type: ignore[method-assign]
+            self.add_item(nxt_listen)
+        elif revealed and self.session.current_card() is not None:
             # 「読んでみよう」は評価しない: 「次へ」だけ
             nxt: discord.ui.Button = discord.ui.Button(label="次へ", style=discord.ButtonStyle.primary)
             nxt.callback = self._rate_callback(SEEN, len(self.session.results))  # type: ignore[method-assign]
@@ -416,6 +454,20 @@ class ReviewView(discord.ui.View):
             )
             listen.callback = self._speak  # type: ignore[method-assign]
             self.add_item(listen)
+
+    def _tap_callback(self, chosen: int, step: int) -> Callable[[discord.Interaction], Awaitable[None]]:
+        @answers_on_failure(SHOW_FAILED)
+        async def callback(interaction: discord.Interaction) -> None:
+            if self.is_finished() or len(self.session.results) != step or self.session.current_listen() is None:
+                await interaction.response.send_message(STALE_RATING, ephemeral=True)
+                return
+            self.session.tap(chosen)  # 答えを見せる前に記録
+            self._show(revealed=True)
+            await interaction.response.edit_message(
+                content=self.session.render(revealed=True, speak=self.speak is not None), view=self
+            )
+
+        return callback
 
     @answers_on_failure(SHOW_FAILED)
     async def _reveal(self, interaction: discord.Interaction) -> None:
