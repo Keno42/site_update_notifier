@@ -159,6 +159,8 @@ class OffBeforeTheReviewTests(unittest.TestCase):
             channel, replies = FakeChannel(), []
             asyncio.run(lessons.start(EndToEndTests.interaction(channel, replies)))
             shown = "\n".join(c or "" for c, _ in replies)
+            self.assertIn("振り返り 1/1", shown, "the review asks the one card left")
+            self.assertNotIn("Today's goal", shown, "the retired card's prompt is not shown (the «Takk.» card is shown reworded by refine-review)")
             self.assertNotIn("Markmið dagsins", shown)
             self.assertEqual([e.items for e in ReviewQueue.load(path, D).entries.values()], [["takk"]], "the retired card is gone from the queue")
 
