@@ -13,7 +13,7 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 import requests
 import tempfile
-from . import lesson, transcribe
+from . import chat_files, lesson, transcribe
 
 TOKEN = config.TOKEN
 CHANNEL_ID = getattr(config, "CHANNEL_ID", 0)
@@ -80,30 +80,36 @@ async def fetch_site_content(session, url: str):
         raise
 
 
-async def call_chatgpt_with_history(messages):
+async def _post_chat(messages) -> tuple[int, Any]:
     url = "https://api.openai.com/v1/chat/completions"
     headers = {
         "Authorization": f"Bearer {CHATGPT_TOKEN}",
         "Content-Type": "application/json",
     }
-    payload = {"model": GPT_MODEL, "messages": messages}
+    payload = {"model": GPT_MODEL, "messages": chat_files.for_api(messages)}
     if REASONING_EFFORT:
         payload["reasoning_effort"] = REASONING_EFFORT
     timeout = aiohttp.ClientTimeout(total=120, connect=15)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.post(url, headers=headers, json=payload) as response:
             if response.status == 200:
-                result = await response.json()
-                answer = result["choices"][0]["message"]["content"].strip()
-                if not answer:
-                    raise ValueError("ChatGPT API returned an empty answer")
-                return answer
-            else:
-                error = await response.text()
-                logging.error(
-                    f"ChatGPT API request failed: {response.status} - {error}"
-                )
-                return ERROR_MESSAGE or "今は返信できませんでした。少し待って、もう一度送ってください。"
+                return response.status, await response.json()
+            return response.status, await response.text()
+
+
+async def call_chatgpt_with_history(messages):
+    # 添付 PDF は 1 日で OpenAI 側から消える (chat_files.EXPIRES_S): 消えた file_id を送ると会話ごと断られる
+    dropped = chat_files.drop_expired(messages)
+    if dropped:
+        logging.info(f"期限の来た PDF を履歴から外しました: {dropped}")
+    status, result = await _post_chat(messages)
+    if status == 200:
+        answer = result["choices"][0]["message"]["content"].strip()
+        if not answer:
+            raise ValueError("ChatGPT API returned an empty answer")
+        return answer
+    logging.error(f"ChatGPT API request failed: {status} - {result}")
+    return ERROR_MESSAGE or "今は返信できませんでした。少し待って、もう一度送ってください。"
 
 
 website_task = None
@@ -155,23 +161,32 @@ async def on_message(message):
 
         # Check for attached audio in the Discord message (similar to Slack logic)
         audio_files = []
+        pdf_files = []
         for attachment in message.attachments:
             if attachment.content_type and attachment.content_type.startswith("audio/"):
                 audio_files.append(attachment)
+            elif chat_files.is_pdf(attachment.content_type, attachment.filename):
+                pdf_files.append(attachment)
 
-        if not prompt and not audio_files:
+        if not prompt and not audio_files and not pdf_files:
             await message.reply("何か質問してにゃ。")
             return
-        if message.reference:
-            if message.author.bot:
-                rounds = (len(conversation_history) - 1) // 2
-                if rounds >= 3:
-                    return
-            conversation_history.append({"role": "user", "content": prompt})
-        else:
+        if message.reference and message.author.bot:
+            rounds = (len(conversation_history) - 1) // 2
+            if rounds >= 3:
+                return
+        uploaded: list[tuple[str, str]] = []
+        if pdf_files and not audio_files:  # 音声があれば今までどおり書き起こしだけ
+            async with message.channel.typing():
+                result = await upload_pdfs(message, pdf_files)
+            if result is None:
+                return
+            uploaded = result
+        content = chat_files.user_content(prompt, uploaded)
+        if not message.reference:
             conversation_history.clear()
             conversation_history.append({"role": "system", "content": SYSTEM_PROMPT})
-            conversation_history.append({"role": "user", "content": prompt})
+        conversation_history.append({"role": "user", "content": content})
         try:
             async with message.channel.typing():
                 if audio_files:
@@ -189,7 +204,10 @@ async def on_message(message):
                     reply_text = await call_chatgpt_with_history(conversation_history)
             if not reply_text:
                 return
-            await message.reply(reply_text)
+            chunks = chat_files.split_reply(reply_text)
+            await message.reply(chunks[0])
+            for chunk in chunks[1:]:
+                await message.channel.send(chunk)
             conversation_history.append({"role": "assistant", "content": reply_text})
         except Exception:
             logging.exception("チャットへの返信に失敗しました")
@@ -202,6 +220,25 @@ async def on_message(message):
         return
     if GREETINGS and HEALTH_CHECK_GREETING in message.content.lower():
         await message.channel.send(random.choice(GREETINGS))
+
+
+async def upload_pdfs(message, pdf_files) -> list[tuple[str, str]] | None:
+    """添付 PDF を Files API に上げて ``(ファイル名, file_id)`` を返す. 上げられなければ理由を返信して None."""
+    uploaded = []
+    for attachment in pdf_files:
+        if attachment.size > chat_files.MAX_BYTES:
+            await message.reply(f"PDF「{attachment.filename}」は大きすぎて読めません（32MB まで）。")
+            return None
+        try:
+            data = await attachment.read()
+            file_id = await chat_files.upload_pdf(CHATGPT_TOKEN, attachment.filename, data)
+        except Exception:
+            logging.exception("PDF のアップロードに失敗しました")
+            await message.reply(f"PDF「{attachment.filename}」を読み込めませんでした。少し待って、もう一度送ってください。")
+            return None
+        logging.info(f"PDF をアップロードしました: {attachment.filename} -> {file_id}")
+        uploaded.append((attachment.filename, file_id))
+    return uploaded
 
 
 async def transcribe_attachment(attachment: discord.Attachment, context: str) -> str:
