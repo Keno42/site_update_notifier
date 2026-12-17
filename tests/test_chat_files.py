@@ -8,7 +8,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from src import chat_files
-from src.chat_files import DEFAULT_PROMPT, EXPIRES_S, MARGIN_S, drop_expired, for_api, is_pdf, split_reply, user_content
+from src.chat_files import (DEFAULT_PROMPT, EXPIRES_S, MARGIN_S, drop_expired, for_api, is_pdf, pdf_bytes, split_reply,
+                             user_content)
 
 
 class PdfDetectionTests(unittest.TestCase):
@@ -25,25 +26,27 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(user_content("hello", []), "hello")
 
     def test_pdf_parts_then_the_question(self):
-        content = user_content("", [("a.pdf", "file-1")], now=100.0)
-        self.assertEqual(content[0], {"type": "file", "file": {"file_id": "file-1"}, "filename": "a.pdf", "uploaded_at": 100.0})
+        content = user_content("", [("a.pdf", "file-1", 10)], now=100.0)
+        self.assertEqual(content[0], {"type": "file", "file": {"file_id": "file-1"}, "filename": "a.pdf", "uploaded_at": 100.0, "bytes": 10})
         self.assertEqual(content[-1], {"type": "text", "text": DEFAULT_PROMPT}, "a PDF alone asks for a summary")
 
     def test_the_api_gets_no_local_marks(self):
-        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": user_content("q", [("a.pdf", "file-1")], now=1.0)}]
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": user_content("q", [("a.pdf", "file-1", 10)], now=1.0)}]
         sent = for_api(messages)
         self.assertEqual(sent[1]["content"][0], {"type": "file", "file": {"file_id": "file-1"}})
         self.assertIn("filename", messages[1]["content"][0], "the history keeps its marks")
 
     def test_expired_pdfs_become_a_note(self):
-        old = {"role": "user", "content": user_content("q1", [("old.pdf", "file-old")], now=0.0)}
-        new = {"role": "user", "content": user_content("q2", [("new.pdf", "file-new")], now=EXPIRES_S)}
+        old = {"role": "user", "content": user_content("q1", [("old.pdf", "file-old", 10)], now=0.0)}
+        new = {"role": "user", "content": user_content("q2", [("new.pdf", "file-new", 20)], now=EXPIRES_S)}
         messages = [{"role": "system", "content": "s"}, old, {"role": "assistant", "content": "a"}, new]
+        self.assertEqual(pdf_bytes(messages), 30)
         self.assertEqual(drop_expired(messages, now=EXPIRES_S - MARGIN_S - 1), [], "before the margin nothing goes")
         self.assertEqual(drop_expired(messages, now=EXPIRES_S - MARGIN_S), ["old.pdf"])
         self.assertEqual(old["content"][0], {"type": "text", "text": "（添付PDF「old.pdf」は期限切れで参照できません）"})
         self.assertEqual(old["content"][1], {"type": "text", "text": "q1"})
         self.assertEqual(new["content"][0]["file"], {"file_id": "file-new"})
+        self.assertEqual(pdf_bytes(messages), 20, "an expired PDF is no longer sent, so it no longer counts")
 
 
 class SplitTests(unittest.TestCase):

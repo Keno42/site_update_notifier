@@ -16,8 +16,10 @@ import aiohttp
 FILES_URL = "https://api.openai.com/v1/files"
 EXPIRES_S = 86400  # 1 日. API の範囲は 3600 (1 時間) から 2592000 (30 日)
 MARGIN_S = 600  # 期限の少し前から履歴では使わない (時計のずれと応答の待ち時間)
-_LOCAL_KEYS = ("filename", "uploaded_at")  # 履歴の file 部分に bot が付ける印. API には送らない
-MAX_BYTES = 32 * 1024 * 1024  # 1 リクエストのファイル入力の上限
+_LOCAL_KEYS = ("filename", "uploaded_at", "bytes")  # 履歴の file 部分に bot が付ける印. API には送らない
+# 1 つの会話で送る PDF の合計の上限. 会話は毎回すべての PDF を送るので、1 件ずつではなく合計で見る (#293 のレビュー).
+# API の合計の上限より小さく取る
+MAX_TOTAL_BYTES = 32 * 1024 * 1024
 DEFAULT_PROMPT = "このPDFの内容を要約してください。"
 
 
@@ -47,16 +49,26 @@ async def upload_pdf(token: str, filename: str, data: bytes, *, expires_s: int =
             return (await response.json())["id"]
 
 
-def user_content(prompt: str, files: list[tuple[str, str]], now: float | None = None) -> str | list[dict[str, Any]]:
-    """ユーザーの発言の content. PDF (``(ファイル名, file_id)``) がなければ今までどおり文字列."""
+def user_content(prompt: str, files: list[tuple[str, str, int]], now: float | None = None) -> str | list[dict[str, Any]]:
+    """ユーザーの発言の content. PDF (``(ファイル名, file_id, バイト数)``) がなければ今までどおり文字列."""
     if not files:
         return prompt
     at = time.time() if now is None else now
     parts: list[dict[str, Any]] = [
-        {"type": "file", "file": {"file_id": file_id}, "filename": name, "uploaded_at": at} for name, file_id in files
+        {"type": "file", "file": {"file_id": file_id}, "filename": name, "uploaded_at": at, "bytes": size}
+        for name, file_id, size in files
     ]
     parts.append({"type": "text", "text": prompt or DEFAULT_PROMPT})
     return parts
+
+
+def pdf_bytes(messages: list[dict[str, Any]]) -> int:
+    """履歴に残っている (次に送られる) PDF の合計バイト数."""
+    return sum(
+        part.get("bytes", 0)
+        for m in messages if isinstance(m.get("content"), list)
+        for part in m["content"] if part.get("type") == "file"
+    )
 
 
 def drop_expired(messages: list[dict[str, Any]], now: float | None = None) -> list[str]:
