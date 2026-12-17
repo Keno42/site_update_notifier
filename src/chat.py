@@ -7,7 +7,9 @@ bot の返事) への返信だけが同じ会話を続ける. 別のチャンネ
 
 from __future__ import annotations
 
+import asyncio
 from collections import OrderedDict
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
@@ -41,24 +43,35 @@ async def complete(messages: list[dict[str, Any]], *, token: str, model: str, re
     return answer
 
 
+@dataclass
+class Conversation:
+    """1 つの会話の履歴と、その会話を 1 つずつ進める鍵.
+
+    返信が重なると、後の返信が前の (まだ断られるかわからない) 発言を含めて送ってしまい、前の発言を外せなくなる
+    (#293 のレビュー). 会話ごとに鍵を取り、発言を足してから返事を受けるまで (外すまで) を 1 つずつ行う."""
+
+    messages: list[dict[str, Any]]
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
 class Conversations:
-    """(チャンネル, メッセージ) → その会話の履歴. 古い会話から ``limit`` 件を超えた分を忘れる."""
+    """(チャンネル, メッセージ) → その会話. 古いものから ``limit`` 件を超えた分を忘れる."""
 
     def __init__(self, limit: int = 1000):
         self.limit = limit
-        self._by_message: OrderedDict[tuple[int, int], list[dict[str, Any]]] = OrderedDict()
+        self._by_message: OrderedDict[tuple[int, int], Conversation] = OrderedDict()
 
-    def find(self, channel_id: int, message_id: int | None) -> list[dict[str, Any]] | None:
+    def find(self, channel_id: int, message_id: int | None) -> Conversation | None:
         if message_id is None:
             return None
         key = (channel_id, message_id)
-        history = self._by_message.get(key)
-        if history is not None:
+        conversation = self._by_message.get(key)
+        if conversation is not None:
             self._by_message.move_to_end(key)
-        return history
+        return conversation
 
-    def remember(self, channel_id: int, message_id: int, history: list[dict[str, Any]]) -> None:
-        self._by_message[(channel_id, message_id)] = history
+    def remember(self, channel_id: int, message_id: int, conversation: Conversation) -> None:
+        self._by_message[(channel_id, message_id)] = conversation
         self._by_message.move_to_end((channel_id, message_id))
         while len(self._by_message) > self.limit:
             self._by_message.popitem(last=False)

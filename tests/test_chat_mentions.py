@@ -2,7 +2,8 @@
 
 - 会話は返信でつながったものだけ: 別のチャンネルや無関係なメッセージへの返信に、ほかの会話の PDF は送られない
 - 期限 (1 日) の来た PDF の file_id は送られない
-- PDF は 1 つの会話で合わせて ``MAX_TOTAL_BYTES`` まで. 断られた発言 (読めなかった PDF) は会話に残らない
+- PDF は 1 つの会話で合わせて ``MAX_TOTAL_BYTES`` まで (期限の来た PDF は数えない). 断られた発言 (読めなかった PDF) は
+  会話に残らない. 同じ会話への返信が重なっても 1 つずつ進む
 """
 import asyncio
 import itertools
@@ -114,6 +115,7 @@ class FakeOpenAI:
         body = await request.json()
         self.chats.append(body)
         if any(f in json.dumps(body) for f in self.refuse_files):
+            await asyncio.sleep(0.2)  # 断るまでの間に、同じ会話への次の返信が来る
             return web.Response(status=400, text="file too large")
         return web.json_response({"choices": [{"message": {"content": f"answer {len(self.chats)}"}}]})
 
@@ -207,6 +209,47 @@ class MentionTests(unittest.TestCase):
         self.assertIn("合わせて 32MB まで", replies["more"][0])
         self.assertEqual(api.uploads, 1, "a refused PDF is not uploaded")
         self.assertEqual(len(api.chats), 1)
+
+    def test_an_expired_pdf_no_longer_counts_toward_the_limit(self):
+        a = Channel(1)
+        replies = {}
+        later = time.time() + chat_files.EXPIRES_S
+
+        async def steps(send):
+            first = Message(a, "", [Attachment("big.pdf", 30 * MB)])
+            await send(first)
+            with mock.patch.object(chat_files.time, "time", return_value=later):
+                small = Message(a, "", [Attachment("small.pdf", 5 * MB)], reply_to=first.reply_ids[0])
+                await send(small)
+            replies["small"] = small.replies
+
+        api = self.run_messages(steps)
+        self.assertEqual(replies["small"], ["answer 2"])
+        self.assertEqual(api.uploads, 2)
+        self.assertEqual(api.file_ids(1), ["file-2"], "only the new PDF is sent")
+
+    def test_overlapping_replies_go_one_at_a_time(self):
+        a = Channel(1)
+        replies = {}
+        api = FakeOpenAI()
+        api.refuse_files.add("file-1")
+
+        async def steps(send):
+            first = Message(a, "hi")
+            await send(first)
+            bad = Message(a, "", [Attachment("bad.pdf", MB)], reply_to=first.reply_ids[0])
+            good = Message(a, "meanwhile", reply_to=first.reply_ids[0])
+            await asyncio.gather(send(bad), send(good))
+            replies.update(bad=bad.replies, good=good.replies)
+            await send(Message(a, "after", reply_to=good.reply_ids[0]))
+
+        with mock.patch.object(sys.modules[__name__], "FakeOpenAI", lambda: api):
+            self.run_messages(steps)
+        self.assertEqual(replies["bad"], ["返信に失敗しました。少し待って、もう一度送ってください。"])
+        self.assertEqual(replies["good"], ["answer 3"], "the overlapping reply waits and is not refused with the bad PDF")
+        for n in (2, 3):
+            self.assertEqual(api.file_ids(n), [], f"request {n} must not carry the refused PDF")
+        self.assertEqual([m["role"] for m in api.chats[3]["messages"]], ["system", "user", "assistant", "user", "assistant", "user"])
 
     def test_a_refused_turn_leaves_the_conversation(self):
         a = Channel(1)

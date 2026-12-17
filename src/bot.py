@@ -151,61 +151,70 @@ async def on_message(message):
         channel_id = message.channel.id
         reference_id = message.reference.message_id if message.reference else None
         # 会話の続きは、その会話のメッセージへの (同じチャンネルでの) 返信だけ (src/chat.py)
-        history = conversations.find(channel_id, reference_id)
-        if history is None:
-            history = [{"role": "system", "content": SYSTEM_PROMPT}]
-        elif message.author.bot and (len(history) - 1) // 2 >= 3:
-            return
-        uploaded: list[tuple[str, str, int]] = []
-        if pdf_files and not audio_files:  # 音声があれば今までどおり書き起こしだけ
-            async with message.channel.typing():
-                result = await upload_pdfs(message, pdf_files, chat_files.pdf_bytes(history))
-            if result is None:
-                return
-            uploaded = result
-        turn = {"role": "user", "content": chat_files.user_content(prompt, uploaded)}
-        history.append(turn)
-        conversations.remember(channel_id, message.id, history)
-        try:
-            async with message.channel.typing():
-                if audio_files:
-                    texts = []
-                    for attachment in audio_files:
-                        try:
-                            texts.append(await transcribe_attachment(attachment, prompt))
-                        except Exception as e:
-                            logging.exception("音声ファイルの処理に失敗しました")
-                            await message.reply(f"音声ファイルの処理に失敗しました: {e}")
-                    reply_text = (
-                        "書き起こしが完了しました:\n" + "\n".join(texts) if texts else ""
-                    )
-                else:
-                    reply_text = await chat.complete(
-                        history, token=CHATGPT_TOKEN, model=GPT_MODEL, reasoning_effort=REASONING_EFFORT
-                    )
-            if not reply_text:
-                return
-            chunks = chat_files.split_reply(reply_text)
-            sent = [await message.reply(chunks[0])]
-            for chunk in chunks[1:]:
-                sent.append(await message.channel.send(chunk))
-            history.append({"role": "assistant", "content": reply_text})
-            for reply in sent:
-                conversations.remember(channel_id, reply.id, history)
-        except Exception:
-            logging.exception("チャットへの返信に失敗しました")
-            # 断られた発言 (読めなかった PDF を含む) を会話に残さない: 残すと続きの返信がすべて同じ理由で断られる
-            if history and history[-1] is turn:
-                history.pop()
-            try:
-                await message.reply(
-                    ERROR_MESSAGE or "返信に失敗しました。少し待って、もう一度送ってください。"
-                )
-            except Exception:
-                logging.exception("失敗の通知も送れませんでした")
+        conversation = conversations.find(channel_id, reference_id)
+        if conversation is None:
+            conversation = chat.Conversation([{"role": "system", "content": SYSTEM_PROMPT}])
+        async with conversation.lock:  # 同じ会話への返信は 1 つずつ (chat.Conversation)
+            await converse(message, conversation, prompt, audio_files, pdf_files)
         return
     if GREETINGS and HEALTH_CHECK_GREETING in message.content.lower():
         await message.channel.send(random.choice(GREETINGS))
+
+
+async def converse(message, conversation: chat.Conversation, prompt: str, audio_files, pdf_files) -> None:
+    """会話に 1 つ発言を足して返事をする. 会話の鍵を取ってから呼ぶ."""
+    channel_id = message.channel.id
+    history = conversation.messages
+    if message.reference and message.author.bot and (len(history) - 1) // 2 >= 3:
+        return
+    uploaded: list[tuple[str, str, int]] = []
+    if pdf_files and not audio_files:  # 音声があれば今までどおり書き起こしだけ
+        # 期限の来た PDF はもう送られないので、上限の計算に入れない
+        chat_files.drop_expired(history)
+        async with message.channel.typing():
+            result = await upload_pdfs(message, pdf_files, chat_files.pdf_bytes(history))
+        if result is None:
+            return
+        uploaded = result
+    turn = {"role": "user", "content": chat_files.user_content(prompt, uploaded)}
+    history.append(turn)
+    conversations.remember(channel_id, message.id, conversation)
+    try:
+        async with message.channel.typing():
+            if audio_files:
+                texts = []
+                for attachment in audio_files:
+                    try:
+                        texts.append(await transcribe_attachment(attachment, prompt))
+                    except Exception as e:
+                        logging.exception("音声ファイルの処理に失敗しました")
+                        await message.reply(f"音声ファイルの処理に失敗しました: {e}")
+                reply_text = (
+                    "書き起こしが完了しました:\n" + "\n".join(texts) if texts else ""
+                )
+            else:
+                reply_text = await chat.complete(
+                    history, token=CHATGPT_TOKEN, model=GPT_MODEL, reasoning_effort=REASONING_EFFORT
+                )
+        if not reply_text:
+            return
+        chunks = chat_files.split_reply(reply_text)
+        sent = [await message.reply(chunks[0])]
+        for chunk in chunks[1:]:
+            sent.append(await message.channel.send(chunk))
+        history.append({"role": "assistant", "content": reply_text})
+        for reply in sent:
+            conversations.remember(channel_id, reply.id, conversation)
+    except Exception:
+        logging.exception("チャットへの返信に失敗しました")
+        # 断られた発言 (読めなかった PDF を含む) を会話に残さない: 残すと続きの返信がすべて同じ理由で断られる
+        history[:] = [m for m in history if m is not turn]
+        try:
+            await message.reply(
+                ERROR_MESSAGE or "返信に失敗しました。少し待って、もう一度送ってください。"
+            )
+        except Exception:
+            logging.exception("失敗の通知も送れませんでした")
 
 
 async def upload_pdfs(message, pdf_files, in_history: int) -> list[tuple[str, str, int]] | None:
