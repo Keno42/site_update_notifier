@@ -137,6 +137,33 @@ class OffBeforeTheReviewTests(unittest.TestCase):
             self.assertNotIn("Repeat", shown)
             self.assertEqual([e.items for e in ReviewQueue.load(path, D).entries.values()], [["takk"]], "and the card is gone from the queue")
 
+    def test_a_retired_instruction_card_is_not_asked_once_off_is_chosen(self):
+        """Review of #291: language-learning-audio #770 renamed «Markmið dagsins:» (``markmid_dagsins_command``) to «Þetta lærum við í dag.», and a
+        queue made before still held the old card; «off» withdrew only the live ids, so the old card was asked. The CLI lists the retired ids too
+        (language-learning-audio ``retired_commands``), and the card leaves the queue before the review."""
+        from datetime import timedelta
+
+        from src.review_queue import Entry
+        from tests.test_lesson import EndToEndTests
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = EndToEndTests.config(None, td)
+            lessons = Lessons(cfg, today=lambda: D)
+            path = cfg.pending_path("yuki")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            q = ReviewQueue.load(path, D)
+            for items, prompt, answer in ((["markmid_dagsins_command"], "Say: Today's goal:, as an instruction.", "Markmið dagsins:"), (["takk"], "Say: Thanks.", "Takk.")):
+                q.entries["|".join(items)] = Entry(items=items, prompt=prompt, answer=answer, source_lesson=1, due=(D - timedelta(days=1)).isoformat())
+            q.save(path)
+            lessons.set_instructions("yuki", "off")
+            channel, replies = FakeChannel(), []
+            asyncio.run(lessons.start(EndToEndTests.interaction(channel, replies)))
+            shown = "\n".join(c or "" for c, _ in replies)
+            self.assertIn("振り返り 1/1", shown, "the review asks the one card left")
+            self.assertNotIn("Today's goal", shown, "the retired card's prompt is not shown (the «Takk.» card is shown reworded by refine-review)")
+            self.assertNotIn("Markmið dagsins", shown)
+            self.assertEqual([e.items for e in ReviewQueue.load(path, D).entries.values()], [["takk"]], "the retired card is gone from the queue")
+
 
 if __name__ == "__main__":
     unittest.main()
