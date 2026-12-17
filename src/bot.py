@@ -13,7 +13,7 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 import requests
 import tempfile
-from . import lesson, transcribe
+from . import chat, chat_files, lesson, transcribe
 
 TOKEN = config.TOKEN
 CHANNEL_ID = getattr(config, "CHANNEL_ID", 0)
@@ -81,29 +81,12 @@ async def fetch_site_content(session, url: str):
 
 
 async def call_chatgpt_with_history(messages):
-    url = "https://api.openai.com/v1/chat/completions"
-    headers = {
-        "Authorization": f"Bearer {CHATGPT_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    payload = {"model": GPT_MODEL, "messages": messages}
-    if REASONING_EFFORT:
-        payload["reasoning_effort"] = REASONING_EFFORT
-    timeout = aiohttp.ClientTimeout(total=120, connect=15)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=payload) as response:
-            if response.status == 200:
-                result = await response.json()
-                answer = result["choices"][0]["message"]["content"].strip()
-                if not answer:
-                    raise ValueError("ChatGPT API returned an empty answer")
-                return answer
-            else:
-                error = await response.text()
-                logging.error(
-                    f"ChatGPT API request failed: {response.status} - {error}"
-                )
-                return ERROR_MESSAGE or "今は返信できませんでした。少し待って、もう一度送ってください。"
+    """/lesson の解説が使う. 断られたら決まりの文を返す."""
+    try:
+        return await chat.complete(messages, token=CHATGPT_TOKEN, model=GPT_MODEL, reasoning_effort=REASONING_EFFORT)
+    except chat.ChatError as e:
+        logging.error(f"ChatGPT API request failed: {e}")
+        return ERROR_MESSAGE or "今は返信できませんでした。少し待って、もう一度送ってください。"
 
 
 website_task = None
@@ -129,7 +112,7 @@ async def on_ready():
         )
 
 
-conversation_history = [{"role": "system", "content": SYSTEM_PROMPT}]
+conversations = chat.Conversations()
 
 
 @client.event
@@ -155,53 +138,106 @@ async def on_message(message):
 
         # Check for attached audio in the Discord message (similar to Slack logic)
         audio_files = []
+        pdf_files = []
         for attachment in message.attachments:
             if attachment.content_type and attachment.content_type.startswith("audio/"):
                 audio_files.append(attachment)
+            elif chat_files.is_pdf(attachment.content_type, attachment.filename):
+                pdf_files.append(attachment)
 
-        if not prompt and not audio_files:
+        if not prompt and not audio_files and not pdf_files:
             await message.reply("何か質問してにゃ。")
             return
-        if message.reference:
-            if message.author.bot:
-                rounds = (len(conversation_history) - 1) // 2
-                if rounds >= 3:
-                    return
-            conversation_history.append({"role": "user", "content": prompt})
-        else:
-            conversation_history.clear()
-            conversation_history.append({"role": "system", "content": SYSTEM_PROMPT})
-            conversation_history.append({"role": "user", "content": prompt})
-        try:
-            async with message.channel.typing():
-                if audio_files:
-                    texts = []
-                    for attachment in audio_files:
-                        try:
-                            texts.append(await transcribe_attachment(attachment, prompt))
-                        except Exception as e:
-                            logging.exception("音声ファイルの処理に失敗しました")
-                            await message.reply(f"音声ファイルの処理に失敗しました: {e}")
-                    reply_text = (
-                        "書き起こしが完了しました:\n" + "\n".join(texts) if texts else ""
-                    )
-                else:
-                    reply_text = await call_chatgpt_with_history(conversation_history)
-            if not reply_text:
-                return
-            await message.reply(reply_text)
-            conversation_history.append({"role": "assistant", "content": reply_text})
-        except Exception:
-            logging.exception("チャットへの返信に失敗しました")
-            try:
-                await message.reply(
-                    ERROR_MESSAGE or "返信に失敗しました。少し待って、もう一度送ってください。"
-                )
-            except Exception:
-                logging.exception("失敗の通知も送れませんでした")
+        channel_id = message.channel.id
+        reference_id = message.reference.message_id if message.reference else None
+        # 会話の続きは、その会話のメッセージへの (同じチャンネルでの) 返信だけ (src/chat.py)
+        conversation = conversations.find(channel_id, reference_id)
+        if conversation is None:
+            conversation = chat.Conversation([{"role": "system", "content": SYSTEM_PROMPT}])
+        async with conversation.lock:  # 同じ会話への返信は 1 つずつ (chat.Conversation)
+            await converse(message, conversation, prompt, audio_files, pdf_files)
         return
     if GREETINGS and HEALTH_CHECK_GREETING in message.content.lower():
         await message.channel.send(random.choice(GREETINGS))
+
+
+async def converse(message, conversation: chat.Conversation, prompt: str, audio_files, pdf_files) -> None:
+    """会話に 1 つ発言を足して返事をする. 会話の鍵を取ってから呼ぶ."""
+    channel_id = message.channel.id
+    history = conversation.messages
+    if message.reference and message.author.bot and (len(history) - 1) // 2 >= 3:
+        return
+    uploaded: list[tuple[str, str, int]] = []
+    if pdf_files and not audio_files:  # 音声があれば今までどおり書き起こしだけ
+        # 期限の来た PDF はもう送られないので、上限の計算に入れない
+        chat_files.drop_expired(history)
+        async with message.channel.typing():
+            result = await upload_pdfs(message, pdf_files, chat_files.pdf_bytes(history))
+        if result is None:
+            return
+        uploaded = result
+    turn = {"role": "user", "content": chat_files.user_content(prompt, uploaded)}
+    history.append(turn)
+    conversations.remember(channel_id, message.id, conversation)
+    try:
+        async with message.channel.typing():
+            if audio_files:
+                texts = []
+                for attachment in audio_files:
+                    try:
+                        texts.append(await transcribe_attachment(attachment, prompt))
+                    except Exception as e:
+                        logging.exception("音声ファイルの処理に失敗しました")
+                        await message.reply(f"音声ファイルの処理に失敗しました: {e}")
+                reply_text = (
+                    "書き起こしが完了しました:\n" + "\n".join(texts) if texts else ""
+                )
+            else:
+                reply_text = await chat.complete(
+                    history, token=CHATGPT_TOKEN, model=GPT_MODEL, reasoning_effort=REASONING_EFFORT
+                )
+        if not reply_text:
+            return
+        chunks = chat_files.split_reply(reply_text)
+        sent = [await message.reply(chunks[0])]
+        for chunk in chunks[1:]:
+            sent.append(await message.channel.send(chunk))
+        history.append({"role": "assistant", "content": reply_text})
+        for reply in sent:
+            conversations.remember(channel_id, reply.id, conversation)
+    except Exception:
+        logging.exception("チャットへの返信に失敗しました")
+        # 断られた発言 (読めなかった PDF を含む) を会話に残さない: 残すと続きの返信がすべて同じ理由で断られる
+        history[:] = [m for m in history if m is not turn]
+        try:
+            await message.reply(
+                ERROR_MESSAGE or "返信に失敗しました。少し待って、もう一度送ってください。"
+            )
+        except Exception:
+            logging.exception("失敗の通知も送れませんでした")
+
+
+async def upload_pdfs(message, pdf_files, in_history: int) -> list[tuple[str, str, int]] | None:
+    """添付 PDF を Files API に上げて ``(ファイル名, file_id, バイト数)`` を返す. 上げられなければ理由を返信して None.
+
+    会話は毎回すべての PDF を送るので、会話に残っている PDF (``in_history`` バイト) と合わせて上限を見る."""
+    total = in_history + sum(attachment.size for attachment in pdf_files)
+    if total > chat_files.MAX_TOTAL_BYTES:
+        limit_mb = chat_files.MAX_TOTAL_BYTES // (1024 * 1024)
+        await message.reply(f"PDF が大きすぎて読めません（1 つの会話で合わせて {limit_mb}MB まで）。新しいメンションで送ってください。")
+        return None
+    uploaded = []
+    for attachment in pdf_files:
+        try:
+            data = await attachment.read()
+            file_id = await chat_files.upload_pdf(CHATGPT_TOKEN, attachment.filename, data)
+        except Exception:
+            logging.exception("PDF のアップロードに失敗しました")
+            await message.reply(f"PDF「{attachment.filename}」を読み込めませんでした。少し待って、もう一度送ってください。")
+            return None
+        logging.info(f"PDF をアップロードしました: {attachment.filename} -> {file_id}")
+        uploaded.append((attachment.filename, file_id, attachment.size))
+    return uploaded
 
 
 async def transcribe_attachment(attachment: discord.Attachment, context: str) -> str:
